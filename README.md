@@ -56,7 +56,7 @@ from ImGui to Esia means writing it again with `esia::ui`.
 | Integration | copy a few files; platform and renderer backends exist for almost everything (Win32, GLFW, SDL, Android, Emscripten ...) | a CMake project that needs FreeType and HarfBuzz (found, or downloaded and built with it). The host creates an Esia device on its own device or context and passes a render target each frame. Windows, Linux (X11) and Android have platform layers; on macOS and iOS the host queues the input events itself, as the examples' frames do |
 | Touch | touch arrives as the mouse; dragging content does not scroll it | a phone's behavior: a finger scrolls a list from anywhere, a row or a slider included, without pressing them; a tap presses, a sideways drag moves a slider. A mouse keeps a desktop's: the wheel and the scroll indicator scroll. The showcase lays itself out for a phone |
 | Platforms | anywhere that can draw triangles: desktop, mobile, web, consoles | Windows, Linux, macOS, iOS, Android |
-| Threads | a context is used from one thread at a time | one UI thread per context; nothing process-wide but the font caches (locked); the widget layer's current `Ui` is per thread, one frame at a time; the input queue and the texture registry are thread-safe; worker threads post to the UI (the island's notifications) |
+| Threads | a context is used from one thread at a time; drawing from another thread is left to the program (an `ImDrawList` of its own, handed over and locked by hand) | any thread draws - shapes, text, glass, glows, SVG - through one `DrawQueue` with `ImDrawList`'s calls, and the render thread draws every thread's latest whole batch with nothing else to set up, the glyph pages a list draws from kept until it was rendered ([THREADING.md](docs/THREADING.md)); one UI thread per context; nothing process-wide but the font caches (locked); the widget layer's current `Ui` is per thread, one frame at a time; the input queue and the texture registry are thread-safe; worker threads post to the UI (the island's notifications) |
 | Maturity | more than ten years old, used in a great many games and engines, with extensions (ImPlot, node editors), bindings for many languages and a stable API | new in 2026: the API can still change, it installs as a CMake package (`find_package(Esia)`) but has no vcpkg or Conan port, and one team works on it |
 
 **Strengths of Esia:**
@@ -66,6 +66,8 @@ from ImGui to Esia means writing it again with `esia::ui`.
 * less CPU than Dear ImGui for text and flat widgets: a frame of text 0.068 ms against 0.076, a frame of plain widgets
   drawn flat 0.024 ms against 0.031 (widgets at rest append last frame's drawing); the glass showcase about half of
   what WGT's Dear ImGui took (0.20 ms against 0.37), with less GPU time too (0.40 ms against 0.44, Direct3D 11);
+* drawing from any thread: a game's, a simulation's or a worker's thread draws shapes and text through one
+  `DrawQueue`, the render thread shows each thread's latest whole batch - and one thread still costs what it did;
 * appearance in one line each: dark or light, the glass look, the accent, a compact density for tools, styles per
   widget or per block rather than one global style;
 * one renderer for Direct3D 9 - 12, OpenGL / ES, Vulkan and Metal, tested against the same golden images on each,
