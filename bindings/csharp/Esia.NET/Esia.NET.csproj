@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Esia's C# bindings: P/Invoke on the C API (include/esia/c/esia.h) in esia.dll / libesia.so / libesia.dylib.
+       netstandard2.1: .NET Core 3.0+, .NET 5+, Mono and Unity load it alike. The native library is not part of this
+       project: put the one CMake built (target esia_c) next to the application, or on the library search path. -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <AssemblyName>Esia.NET</AssemblyName>
+    <RootNamespace>Esia</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Version>0.1.0</Version>
+    <Description>C# bindings of Esia, a GPU UI renderer: liquid glass, signed-distance-field shapes, text and SVG on Direct3D 9-12, OpenGL, Vulkan and Metal.</Description>
+  </PropertyGroup>
+</Project>

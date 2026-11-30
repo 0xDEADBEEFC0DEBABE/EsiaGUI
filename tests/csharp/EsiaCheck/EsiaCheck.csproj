@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The C API test scene (tests/c_api/scene.c) through the C# bindings: prints the same lines as esia_c_api_hashes
+       (ctest esia_csharp_check, ESIA_DOTNET_TESTS=ON). The native library comes from the search path. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>Major</RollForward>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\bindings\csharp\Esia.NET\Esia.NET.csproj" />
+  </ItemGroup>
+</Project>
