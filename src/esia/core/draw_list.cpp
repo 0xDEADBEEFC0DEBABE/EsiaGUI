@@ -704,4 +704,68 @@ namespace esia
             n += l->FxInstances().size();
         return n;
     }
+
+    namespace
+    {
+        struct Fnv64
+        {
+            std::uint64_t h = 14695981039346656037ull;
+            void Bytes(const void* data, std::size_t size)
+            {
+                const auto* b = static_cast<const unsigned char*>(data);
+                for (std::size_t i = 0; i < size; ++i)
+                    h = (h ^ b[i]) * 1099511628211ull;
+            }
+            template <class T>
+            void Value(const T& v)
+            {
+                Bytes(&v, sizeof(v));
+            }
+            template <class V>
+            void Array(const V& v)
+            {
+                Value((std::uint64_t)v.size());
+                if (!v.empty())
+                    Bytes(v.data(), v.size() * sizeof(v[0]));
+            }
+            void Rect4(const Rect& r)
+            {
+                Value(r.min.x);
+                Value(r.min.y);
+                Value(r.max.x);
+                Value(r.max.y);
+            }
+        };
+    }
+
+    std::uint64_t DrawList::ContentHash() const
+    {
+        // The elements are hashed as bytes where they have no padding and every byte is written (vertices, indices,
+        // quads, FX instances - memset before they are filled - layers, fades); commands field by field.
+        static_assert(sizeof(Vertex) == 20 && sizeof(QuadInstance) == 32, "padding-free elements");
+        static_assert(sizeof(fx::LayerParams) == 14 * sizeof(float) && sizeof(fx::FadeParams) == 4 * sizeof(float), "padding-free elements");
+        Fnv64 f;
+        f.Array(vtx_);
+        f.Array(idx_);
+        f.Array(quads_);
+        f.Array(fx_);
+        f.Array(layers_);
+        f.Array(fades_);
+        f.Value((std::uint64_t)cmds_.size());
+        for (const DrawCmd& c : cmds_)
+        {
+            f.Value((std::uint8_t)c.kind);
+            f.Rect4(c.clip);
+            f.Value(c.texture);
+            f.Value((std::uint8_t)((c.anyTexture ? 1 : 0) | (c.shapes ? 2 : 0) | (c.callback ? 4 : 0)));
+            f.Value(c.first);
+            f.Value(c.count);
+            f.Value(c.effect);
+            f.Value(c.payload);
+            f.Value(c.vtxFirst);
+            f.Value(c.vtxEnd);
+            f.Rect4(c.vtxBounds);
+        }
+        return f.h;
+    }
 }

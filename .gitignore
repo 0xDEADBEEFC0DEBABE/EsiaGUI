@@ -6,6 +6,14 @@
 *.suo
 CMakeUserPresets.json
 
+# .NET build output (bindings/csharp, examples/csharp, tests/csharp)
+/bindings/**/bin/
+/bindings/**/obj/
+/examples/csharp/**/bin/
+/examples/csharp/**/obj/
+/tests/csharp/**/bin/
+/tests/csharp/**/obj/
+
 # logs and demo / tool output written next to the executable or the working directory
 *.log
 # ... but the conformance suite's recorded command streams are goldens (tests/conformance/golden/null)
