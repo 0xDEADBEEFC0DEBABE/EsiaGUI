@@ -1,0 +1,106 @@
+# Threads: drawing from any thread under ThreadSanitizer, and under AddressSanitizer + UBSan (docs/THREADING.md) - thread
+# batches and leases, the glyph atlases' generations, the FreeType text system's per-thread state, the DrawQueue and the
+# C API's queue, step by step and under randomized stress - on Linux (clang + lld; the GPU parts on Mesa's lavapipe and
+# llvmpipe). Pull requests that touch the engine, and by hand. See docs/CI.md.
+name: Threads
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'include/esia/c/**'
+      - 'include/esia/core/**'
+      - 'include/esia/render/**'
+      - 'include/esia/text/**'
+      - 'src/esia/c/**'
+      - 'src/esia/core/**'
+      - 'src/esia/render/**'
+      - 'src/esia/text/**'
+      - 'tests/c_api/**'
+      - 'tests/threads/**'
+      - 'tests/render/**'
+      - 'tests/esia_test.cpp'
+      - 'CMakePresets.json'
+      - '.github/workflows/threads.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CMAKE_COLOR_DIAGNOSTICS: 'ON'
+  VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
+  VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
+  LIBGL_ALWAYS_SOFTWARE: '1'
+  GALLIUM_DRIVER: llvmpipe
+  # a report fails its test; a lock-order report with both stacks
+  TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
+  UBSAN_OPTIONS: print_stacktrace=1
+  # the randomized stress tests (tests/threads/test_thread_stress.cpp): seconds each
+  ESIA_STRESS_SECONDS: '3'
+
+jobs:
+  tsan:
+    name: linux-clang-tsan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      # libclang-rt-18-dev: the sanitizers' runtimes (clang only recommends it: --no-install-recommends leaves it out)
+      - name: Install toolchain, ThreadSanitizer's runtime, Mesa, FreeType / HarfBuzz, X11
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm libclang-rt-18-dev cmake ninja-build python3 \
+            libegl-dev libgles-dev libgl-dev libegl-mesa0 libgl1-mesa-dri \
+            libvulkan-dev libvulkan1 mesa-vulkan-drivers \
+            libfreetype-dev libharfbuzz-dev libx11-dev libjpeg-dev
+
+      # ThreadSanitizer's shadow memory needs the address space laid out with 28 random bits (kernels since 6.5: 32)
+      - name: Address-space randomness for ThreadSanitizer
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Configure
+        run: cmake --preset linux-clang-tsan -DESIA_WERROR=ON -DESIA_BACKEND_OPENGL=ON -DESIA_BACKEND_VULKAN=ON
+
+      - name: Build
+        run: cmake --build --preset linux-clang-tsan --target esia_thread_tests esia_c_api_tests esia_text_ft_tests
+
+      - name: Test
+        run: >
+          ctest --preset linux-clang-tsan --timeout 900
+          -R "^(esia_thread_tests|esia_c_api_tests|esia_c_api_render_(vulkan|opengl|gles)|esia_text_ft_tests)$"
+
+  asan:
+    name: linux-clang-asan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain, the sanitizers' runtimes, Mesa, FreeType / HarfBuzz, X11
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm libclang-rt-18-dev cmake ninja-build python3 \
+            libegl-dev libgles-dev libgl-dev libegl-mesa0 libgl1-mesa-dri \
+            libvulkan-dev libvulkan1 mesa-vulkan-drivers \
+            libfreetype-dev libharfbuzz-dev libx11-dev libjpeg-dev
+
+      - name: Configure
+        run: cmake --preset linux-clang-asan -DESIA_WERROR=ON -DESIA_BACKEND_OPENGL=ON -DESIA_BACKEND_VULKAN=ON
+
+      # esia_render_tests too (the Painter's flat tiles: UBSan's float-to-int checks); not under ThreadSanitizer (it
+      # counts allocations with an operator new of its own)
+      - name: Build
+        run: cmake --build --preset linux-clang-asan --target esia_thread_tests esia_c_api_tests esia_text_ft_tests esia_render_tests
+
+      - name: Test
+        run: >
+          ctest --preset linux-clang-asan --timeout 900
+          -R "^(esia_thread_tests|esia_c_api_tests|esia_c_api_render_(vulkan|opengl|gles)|esia_text_ft_tests|esia_render_tests)$"

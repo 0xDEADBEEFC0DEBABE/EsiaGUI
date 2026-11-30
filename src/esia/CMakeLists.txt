@@ -71,6 +71,7 @@ add_library(esia_core STATIC
     core/debug.cpp
     core/items.cpp
     core/layout.cpp
+    core/lease.cpp
     core/state.cpp
     core/draw_list.cpp
     core/input.cpp
@@ -83,6 +84,7 @@ add_library(esia::core ALIAS esia_core)
 
 # ------------------------------------------------------------------ renderer
 add_library(esia_render STATIC
+    render/draw_queue.cpp
     render/painter.cpp
     render/line_kernels.cpp
     render/frame_plan.cpp

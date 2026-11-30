@@ -454,7 +454,11 @@ namespace esia
         }
     }
 
-    Painter::Painter(DrawList& drawList, const PainterEnv& env) : dl_(&drawList), env_(env), alpha_(env.alpha) {}
+    Painter::Painter(DrawList& drawList, const PainterEnv& env) : dl_(&drawList), env_(env), alpha_(env.alpha)
+    {
+        if (env_.text)
+            env_.text = env_.text->ThreadSystem();   // this thread's own, for every text call of this Painter
+    }
 
     // ------------------------------------------------------------ shapes
     void Painter::Rect(const esia::Rect& r, const Style& s) { EmitShape(fx::ShapeKind::RoundRect, r, s, nullptr); }
@@ -1207,7 +1211,8 @@ namespace esia
             {
                 CornerOf((float)in[2 + c] * (1.0f / 64.0f), maxR, smoothing, R[c], n[c]);
                 R[c] = (float)RoundI(R[c] * 8.0f) * 0.125f;
-                n[c] = (float)RoundI(n[c] * 64.0f) * (1.0f / 64.0f);
+                // a corner rounded to nothing is square (its exponent would divide by its radius: NaN coverage)
+                n[c] = R[c] > 0.0f ? (float)RoundI(n[c] * 64.0f) * (1.0f / 64.0f) : 2.0f;
                 bigR = std::max(bigR, R[c]);
             }
             if (bigR > 96.0f)

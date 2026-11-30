@@ -25,7 +25,7 @@ namespace Esia
         /// <summary>The C API version of the loaded library: (major &lt;&lt; 16) | minor.</summary>
         public static uint ApiVersion => Native.esia_api_version();
         /// <summary>The C API version these bindings were written for.</summary>
-        public const uint BindingsApiVersion = (1u << 16) | 0u;
+        public const uint BindingsApiVersion = (1u << 16) | 1u;
         public static string Version => Native.Utf8(Native.esia_version_string()) ?? "";
         public static string LastError => Native.LastError();
 
@@ -287,6 +287,7 @@ namespace Esia
     public sealed unsafe class Painter : IDisposable
     {
         public IntPtr Handle { get; private set; }
+        private readonly bool _owned = true;
 
         /// <summary>A painter not drawing anywhere yet: <see cref="Reset"/> puts it on a list.</summary>
         public Painter()
@@ -294,6 +295,13 @@ namespace Esia
             Handle = Native.esia_painter_create(IntPtr.Zero, null);
             if (Handle == IntPtr.Zero)
                 throw Library.Fail("esia_painter_create");
+        }
+
+        // a painter someone else owns (a draw queue thread's): Dispose only forgets it
+        internal Painter(IntPtr borrowed)
+        {
+            Handle = borrowed;
+            _owned = false;
         }
 
         public Painter(DrawList list, in PainterEnv env) : this() => Reset(list, env);
@@ -514,8 +522,108 @@ namespace Esia
 
         public void Dispose()
         {
-            if (Handle != IntPtr.Zero)
+            if (Handle != IntPtr.Zero && _owned)
                 Native.esia_painter_destroy(Handle);
+            Handle = IntPtr.Zero;
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------- drawing from any thread
+
+    /// <summary>
+    /// Drawing published from any thread to the thread that renders: one object for every thread. A thread just draws -
+    /// its batch begins with its first call and is published when its next burst of drawing begins after a pause;
+    /// <see cref="Commit"/> publishes it at once (the lowest latency), and from then on that thread's batches end only at
+    /// its commits; a thread that draws only now and then commits (its last drawing would wait for its next). The render
+    /// thread draws every thread's latest whole batch until a newer one comes
+    /// (<see cref="Renderer.Render(DrawQueue, in FrameInfo, TextureRegistry?, uint)"/>); its own drawing shows in the
+    /// same frame. Colors are Dear ImGui's (0xAABBGGRR, <see cref="Col32"/>).
+    /// </summary>
+    public sealed unsafe class DrawQueue : IDisposable
+    {
+        public IntPtr Handle { get; private set; }
+
+        public DrawQueue(TextSystem? text, Font font, double maxAge = 0) : this(text, font, PainterEnv.Default, maxAge) { }
+
+        /// <param name="text">the text system threads draw text with (null: shapes only)</param>
+        /// <param name="font">AddText's font</param>
+        /// <param name="env">what every thread's painter draws with (its text: the queue's)</param>
+        /// <param name="maxAge">&gt; 0: a thread's drawing older than this many seconds is not drawn</param>
+        public DrawQueue(TextSystem? text, Font font, in PainterEnv env, double maxAge = 0)
+        {
+            Native.esia_draw_queue_desc_init(out NativeDrawQueueDesc d);
+            d.Text = text?.Handle ?? IntPtr.Zero;
+            d.Font = font;
+            d.MaxAge = maxAge;
+            d.Env = env;
+            Handle = Native.esia_draw_queue_create(&d);
+            if (Handle == IntPtr.Zero)
+                throw Library.Fail("esia_draw_queue_create");
+        }
+
+        public static uint Col32(int r, int g, int b, int a = 255) => (uint)r | ((uint)g << 8) | ((uint)b << 16) | ((uint)a << 24);
+
+        /// <summary>The queue's painter - the whole Painter API: each call through it draws into the calling thread's batch.
+        /// Good on every thread for as long as the queue (it may be kept); disposing it lets go of nothing.</summary>
+        public Painter Paint() => new Painter(Native.esia_draw_queue_painter(Handle));
+        public void Commit() => Native.esia_draw_queue_commit(Handle);
+        /// <summary>Drops the batch being drawn.</summary>
+        public void Discard() => Native.esia_draw_queue_discard(Handle);
+        /// <summary>The calling thread's drawing goes.</summary>
+        public void Clear() => Native.esia_draw_queue_clear(Handle);
+        /// <summary>The calling thread's place among the others (ascending; default 0, then first come).</summary>
+        public void SetOrder(int order) => Native.esia_draw_queue_set_order(Handle, order);
+        /// <summary>Forgets the calling thread (threads that end go by themselves).</summary>
+        public void ReleaseThread() => Native.esia_draw_queue_release_thread(Handle);
+        /// <summary>What threads draw for from now on, instead of each render's frame.</summary>
+        public void SetFrame(Rect clip, float pixelsPerUnit = 1.0f, double time = -1.0) => Native.esia_draw_queue_set_frame(Handle, clip, pixelsPerUnit, time);
+        /// <summary>Threads with drawing up.</summary>
+        public int Threads => Native.esia_draw_queue_threads(Handle);
+
+        // ---- Dear ImGui's ImDrawList, on the calling thread's list (`segments` is ignored: the shapes are exact)
+        public void AddLine(Vec2 a, Vec2 b, uint col, float thickness = 1.0f) => Native.esia_draw_queue_add_line(Handle, a, b, col, thickness);
+        public void AddRect(Vec2 min, Vec2 max, uint col, float rounding = 0.0f, int flags = 0, float thickness = 1.0f) =>
+            Native.esia_draw_queue_add_rect(Handle, min, max, col, rounding, flags, thickness);
+        public void AddRectFilled(Vec2 min, Vec2 max, uint col, float rounding = 0.0f, int flags = 0) =>
+            Native.esia_draw_queue_add_rect_filled(Handle, min, max, col, rounding, flags);
+        public void AddCircle(Vec2 center, float radius, uint col, int segments = 0, float thickness = 1.0f) =>
+            Native.esia_draw_queue_add_circle(Handle, center, radius, col, segments, thickness);
+        public void AddCircleFilled(Vec2 center, float radius, uint col, int segments = 0) =>
+            Native.esia_draw_queue_add_circle_filled(Handle, center, radius, col, segments);
+        public void AddTriangle(Vec2 a, Vec2 b, Vec2 c, uint col, float thickness = 1.0f) => Native.esia_draw_queue_add_triangle(Handle, a, b, c, col, thickness);
+        public void AddTriangleFilled(Vec2 a, Vec2 b, Vec2 c, uint col) => Native.esia_draw_queue_add_triangle_filled(Handle, a, b, c, col);
+        /// <summary>flags: 1 = closed</summary>
+        public void AddPolyline(ReadOnlySpan<Vec2> points, uint col, int flags = 0, float thickness = 1.0f)
+        {
+            fixed (Vec2* p = points)
+                Native.esia_draw_queue_add_polyline(Handle, p, points.Length, col, flags, thickness);
+        }
+        public void AddText(Vec2 pos, uint col, string text)
+        {
+            Span<byte> stack = stackalloc byte[512];
+            using var u = new Utf8(text, stack);
+            fixed (byte* p = u.Bytes)
+                Native.esia_draw_queue_add_text(Handle, pos, col, p, u.Length);
+        }
+        public void AddText(Font font, Vec2 pos, uint col, string text)
+        {
+            Span<byte> stack = stackalloc byte[512];
+            using var u = new Utf8(text, stack);
+            fixed (byte* p = u.Bytes)
+                Native.esia_draw_queue_add_text_font(Handle, font, pos, col, p, u.Length);
+        }
+        /// <summary>UTF-8 text ("label"u8): no conversion at all.</summary>
+        public void AddText(Vec2 pos, uint col, ReadOnlySpan<byte> utf8)
+        {
+            fixed (byte* p = utf8)
+                Native.esia_draw_queue_add_text(Handle, pos, col, p, utf8.Length);
+        }
+
+        /// <summary>After every thread stopped drawing through it and the last render using it returned.</summary>
+        public void Dispose()
+        {
+            if (Handle != IntPtr.Zero)
+                Native.esia_draw_queue_destroy(Handle);
             Handle = IntPtr.Zero;
         }
     }
@@ -731,15 +839,24 @@ namespace Esia
         }
 
         /// <summary>Several lists, back to front.</summary>
-        public void Render(ReadOnlySpan<DrawList> lists, in FrameInfo frame, TextureRegistry? textures, uint target, in RenderParams parameters)
+        public void Render(ReadOnlySpan<DrawList> lists, in FrameInfo frame, TextureRegistry? textures, uint target, in RenderParams parameters) =>
+            Render(lists, null, frame, textures, target, parameters);
+
+        /// <summary>Every thread's latest drawing through `queue` (the render thread's own too).</summary>
+        public void Render(DrawQueue queue, in FrameInfo frame, TextureRegistry? textures, uint target) =>
+            Render(ReadOnlySpan<DrawList>.Empty, queue, frame, textures, target, RenderParams.Default);
+
+        /// <summary>`lists`, back to front, and above them every thread's latest drawing through `queue`.</summary>
+        public void Render(ReadOnlySpan<DrawList> lists, DrawQueue? queue, in FrameInfo frame, TextureRegistry? textures, uint target, in RenderParams parameters)
         {
             IntPtr* l = stackalloc IntPtr[lists.Length > 0 ? lists.Length : 1];
             for (int i = 0; i < lists.Length; ++i)
                 l[i] = lists[i].Handle;
-            Submit(l, lists.Length, frame, textures, target, parameters);
+            Submit(l, lists.Length, frame, textures, target, parameters, queue);
         }
 
-        private void Submit(IntPtr* lists, int count, in FrameInfo frame, TextureRegistry? textures, uint target, in RenderParams parameters)
+        private void Submit(IntPtr* lists, int count, in FrameInfo frame, TextureRegistry? textures, uint target, in RenderParams parameters,
+                            DrawQueue? queue = null)
         {
             NativeFrame f;
             f.Lists = lists;
@@ -750,8 +867,15 @@ namespace Esia
             f.Time = frame.Time;
             f.DeltaTime = frame.DeltaTime;
             fixed (RenderParams* p = &parameters)
-                if (Native.esia_renderer_render(Handle, &f, textures?.Handle ?? IntPtr.Zero, target, p) == 0)
+            {
+                if (queue != null)
+                {
+                    if (Native.esia_renderer_render_queue(Handle, &f, queue.Handle, textures?.Handle ?? IntPtr.Zero, target, p) == 0)
+                        throw Library.Fail("esia_renderer_render_queue");
+                }
+                else if (Native.esia_renderer_render(Handle, &f, textures?.Handle ?? IntPtr.Zero, target, p) == 0)
                     throw Library.Fail("esia_renderer_render");
+            }
         }
 
         public RenderStats Stats

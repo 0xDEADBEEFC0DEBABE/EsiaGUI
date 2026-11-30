@@ -32,6 +32,32 @@
       }
     },
     {
+      "name": "linux-clang-tsan",
+      "displayName": "Esia - Linux, clang + lld, ThreadSanitizer (RelWithDebInfo)",
+      "inherits": "linux-clang",
+      "binaryDir": "${sourceDir}/build/linux-clang-tsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_FLAGS": "-fsanitize=thread",
+        "CMAKE_CXX_FLAGS": "-fsanitize=thread",
+        "CMAKE_EXE_LINKER_FLAGS": "-fuse-ld=lld -fsanitize=thread",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fuse-ld=lld -fsanitize=thread"
+      }
+    },
+    {
+      "name": "linux-clang-asan",
+      "displayName": "Esia - Linux, clang + lld, AddressSanitizer + UndefinedBehaviorSanitizer (RelWithDebInfo)",
+      "inherits": "linux-clang",
+      "binaryDir": "${sourceDir}/build/linux-clang-asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fuse-ld=lld -fsanitize=address,undefined",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fuse-ld=lld -fsanitize=address,undefined"
+      }
+    },
+    {
       "name": "macos-clang",
       "displayName": "Esia - macOS, clang + lld (Debug)",
       "inherits": "esia-base",
@@ -139,6 +165,8 @@
   "buildPresets": [
     { "name": "linux-clang", "configurePreset": "linux-clang" },
     { "name": "linux-clang-release", "configurePreset": "linux-clang-release" },
+    { "name": "linux-clang-tsan", "configurePreset": "linux-clang-tsan" },
+    { "name": "linux-clang-asan", "configurePreset": "linux-clang-asan" },
     { "name": "macos-clang", "configurePreset": "macos-clang" },
     { "name": "ios", "configurePreset": "ios" },
     { "name": "ios-simulator", "configurePreset": "ios-simulator" },
@@ -152,6 +180,8 @@
   "testPresets": [
     { "name": "linux-clang", "configurePreset": "linux-clang", "output": { "outputOnFailure": true } },
     { "name": "linux-clang-release", "configurePreset": "linux-clang-release", "output": { "outputOnFailure": true } },
+    { "name": "linux-clang-tsan", "configurePreset": "linux-clang-tsan", "output": { "outputOnFailure": true } },
+    { "name": "linux-clang-asan", "configurePreset": "linux-clang-asan", "output": { "outputOnFailure": true } },
     { "name": "macos-clang", "configurePreset": "macos-clang", "output": { "outputOnFailure": true } },
     { "name": "windows-clang-cl", "configurePreset": "windows-clang-cl", "output": { "outputOnFailure": true } },
     { "name": "windows-msvc", "configurePreset": "windows-msvc", "configuration": "Debug", "output": { "outputOnFailure": true } }
