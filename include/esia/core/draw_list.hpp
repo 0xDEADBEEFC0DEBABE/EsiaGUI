@@ -412,6 +412,10 @@ namespace esia
         // A fade begun earlier in the frame may still change (a bar floating over the bottom of its area)
         std::vector<fx::FadeParams>& Fades() { return fades_; }
         bool Empty() const { return cmds_.empty(); }
+        // A 64-bit hash (FNV-1a) of everything the list holds that the renderer reads - vertices, indices, quads, FX
+        // instances, layers, fades and the commands' fields (not their callbacks' addresses): the same draws give the
+        // same hash, in any program (frame-change checks; the C API's tests compare C, C# and C++ with it).
+        std::uint64_t ContentHash() const;
 
         // ---- recording (DrawRecord)
         // Records what is added from here, until EndRecord; one recording at a time.
