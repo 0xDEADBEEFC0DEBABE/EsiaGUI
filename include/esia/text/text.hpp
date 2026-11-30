@@ -10,7 +10,13 @@
 // TextRendering (the design's outlines in grayscale unless asked otherwise); sub-pixel glyphs go to RGBA8 pages flagged
 // TextureFlags_LcdCoverage, drawn with dual-source blending. Bitmap fonts draw their own pixels (freetype.hpp).
 //
-// Threading: a TextSystem belongs to one UI thread (like the Context that uses it).
+// Threading: a TextSystem belongs to one thread, unless it says otherwise. The FreeType text system (freetype.hpp)
+// may be called from any thread: each thread lays out and draws with state of its own, sharing the fonts and the
+// glyph pages. What a thread draws pins the pages it uses inside its batch (esia/core/lease.hpp) - opened by its
+// first drawing call (or a Painter's creation) when none is open, ended by its next NewFrame (the frame contract: the
+// lists it drew before were rendered) or handed over by EndThreadBatch / a DrawQueue - so pages are never rewound
+// under lists another thread still renders. A Painter that draws text belongs to the batch it was created in (or the
+// thread's later NewFrames): one a thread keeps across a BeginThreadBatch / EndThreadBatch of its own is not covered.
 #pragma once
 #include "esia/base/math.hpp"
 #include "esia/base/utf8.hpp"
@@ -316,6 +322,15 @@ namespace esia::text
         // Changes whenever a text drawn again the same way could come out otherwise: the glyph pages started over,
         // another rendering, another density, other fonts. 0: draws are not noted (they cannot be done again).
         virtual std::uint64_t DrawGeneration() { return 0; }
+
+        // ---- threads
+        // Forgets the calling thread's own state (its layouts and scratch): a thread that will draw no more text. Threads
+        // that end are forgotten by themselves; this is for pools that keep theirs. Its batch is left as it is.
+        virtual void ReleaseThread() {}
+        // The calling thread's own text system, to call directly for a while - within the thread's batch, as a Painter
+        // does for its lifetime - without finding the thread's state or checking its batch on every call (the batch is
+        // opened and pinned here). Itself, for a single-thread one.
+        virtual TextSystem* ThreadSystem() { return this; }
 
         // ---- editing
         // The caret stops of `text` laid out as one line (line breaks are not honored: single-line fields), in logical

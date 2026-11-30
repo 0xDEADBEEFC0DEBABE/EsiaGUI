@@ -2,15 +2,72 @@
 // after frame apart from the others - or in textures of their own when larger than a page; masks of icons that last as
 // tiles of the text's pages; and Draw - a document rasterized at the size and place it is drawn, its texels on the
 // target's pixels, as far as the clip rect shows it.
+#include "esia/core/lease.hpp"
 #include "esia/core/texture.hpp"
 #include "esia/render/painter.hpp"
 #include "esia/text/glyph_atlas.hpp"
 #include "svg_internal.hpp"
 #include <cmath>
 #include <cstring>
+#include <mutex>
 
 namespace esia::svg
 {
+    // A drawing's own texture, pinned as a glyph page is by the batch, the lease or the pin collector of whatever draws
+    // it (esia/core/lease.hpp): the atlas lets it go when it was not drawn the last frame, and it goes once no list that
+    // drew it - a DrawQueue's, rendered on another thread - holds it any more. It may outlive the atlas (the registry
+    // outlives both).
+    struct Atlas::OwnTexture final : PinOwner
+    {
+        TextureRegistry* textures = nullptr;
+        TextureId texture = 0;
+        std::mutex mutex;
+        int pins = 0;
+        bool retired = false;   // the atlas let it go: it goes with its last pin
+
+        // drawn: pinned in the calling thread's batch (and the collectors open there)
+        void Pin()
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            pins += PinInThreadBatch(this, nullptr);
+        }
+
+        void Repin(void*) override
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            ++pins;
+        }
+
+        void Unpin(void*) override
+        {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (--pins > 0 || !retired)
+                    return;
+            }
+            Gone();
+        }
+
+        // the atlas's: not drawn any more (or the atlas goes)
+        void Retire()
+        {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                retired = true;
+                if (pins > 0)
+                    return;
+            }
+            Gone();
+        }
+
+    private:
+        void Gone()
+        {
+            textures->Destroy(texture);
+            delete this;
+        }
+    };
+
     namespace
     {
         // one texel of transparent border around every drawing: sampled between texels, its edges keep their color
@@ -65,7 +122,7 @@ namespace esia::svg
     Atlas::~Atlas()
     {
         for (const auto& o : own_)
-            textures_.Destroy(o.second.texture);
+            o.second.texture->Retire();   // (gone now, or with the last list that holds it)
     }
 
     void Atlas::Recycle(Image& img)
@@ -88,11 +145,12 @@ namespace esia::svg
         made_.clear();
         std::swap(found_, foundBefore_);
         found_.clear();
-        // textures of their own that the last frame did not draw, the parts of drawings it did not draw
+        // textures of their own that the last frame did not draw (they go once no list holds them), the parts of
+        // drawings it did not draw
         for (auto it = own_.begin(); it != own_.end();)
             if (it->second.frame + 1 < frame_)
             {
-                textures_.Destroy(it->second.texture);
+                it->second.texture->Retire();
                 it = own_.erase(it);
             }
             else
@@ -254,11 +312,15 @@ namespace esia::svg
                 const TextureId texture = textures_.Create(info, img.pixels.data());
                 if (texture == 0)
                     return nullptr;
-                it = own_.emplace(key, Own{texture, img.width, img.height, frame_}).first;
+                auto* own = new OwnTexture();
+                own->textures = &textures_;
+                own->texture = texture;
+                it = own_.emplace(key, Own{own, img.width, img.height, frame_}).first;
                 keep(img, true);
             }
             it->second.frame = frame_;
-            entry_.texture = it->second.texture;
+            it->second.texture->Pin();   // in the batch that draws it: kept while the list that does is up
+            entry_.texture = it->second.texture->texture;
             entry_.uv0 = Vec2((float)kBorder / (float)it->second.width, (float)kBorder / (float)it->second.height);
             entry_.uv1 = Vec2(1.0f, 1.0f) - entry_.uv0;
             return &entry_;
