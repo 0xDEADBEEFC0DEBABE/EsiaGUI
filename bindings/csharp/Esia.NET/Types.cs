@@ -387,6 +387,16 @@ namespace Esia
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeDrawQueueDesc
+    {
+        public uint StructSize;
+        public IntPtr Text;
+        public Font Font;
+        public double MaxAge;
+        public PainterEnv Env;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct NativeTextDesc
     {
         public uint StructSize;

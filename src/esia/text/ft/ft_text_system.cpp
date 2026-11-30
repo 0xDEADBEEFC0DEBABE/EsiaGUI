@@ -47,6 +47,8 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <mutex>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -416,36 +418,149 @@ namespace esia::text
             return ++next;
         }
 
-        class FreeTypeTextSystem final : public TextSystem
+        // The faces of a text system: appended (under SharedText::ftMutex), never moved or removed until the system
+        // goes, read from any thread without a lock - an index below size() is published.
+        class FaceList
         {
         public:
-            FreeTypeTextSystem(TextureRegistry& textures, const FreeTypeDesc& desc)
-                : atlas_(textures, GlyphAtlasDesc{desc.atlasPageSize, desc.atlasMaxPages, 1}),
-                  colorAtlas_(textures, GlyphAtlasDesc{std::min(desc.atlasPageSize, 1024), 2, 1, TextureFormat::RGBA8}),
-                  fieldAtlas_(textures, GlyphAtlasDesc{desc.atlasPageSize, 2, 1, TextureFormat::RGBA8, TextureFlags_DistanceField}),
-                  fields_(FieldMakerDesc{desc.fieldThreads, desc.fieldCacheDirectory}), rendering_(desc.rendering), pending_(desc.rendering)
+            static constexpr std::size_t kChunk = 64, kChunks = 1024;   // 65536: FontIds are 16-bit
+
+            FaceList() = default;
+            FaceList(const FaceList&) = delete;
+            FaceList& operator=(const FaceList&) = delete;
+            ~FaceList() { clear(); }
+
+            std::size_t size() const { return count_.load(std::memory_order_acquire); }
+            std::unique_ptr<Face>& operator[](std::size_t i) const { return (*chunks_[i / kChunk].load(std::memory_order_acquire))[i % kChunk]; }
+            void push_back(std::unique_ptr<Face> face)
             {
+                const std::size_t n = count_.load(std::memory_order_relaxed);
+                Chunk* c = chunks_[n / kChunk].load(std::memory_order_relaxed);
+                if (!c)
+                {
+                    c = new Chunk();
+                    chunks_[n / kChunk].store(c, std::memory_order_release);
+                }
+                (*c)[n % kChunk] = std::move(face);
+                count_.store(n + 1, std::memory_order_release);
+            }
+            void clear()   // (the system's end: nobody reads)
+            {
+                const std::size_t n = count_.exchange(0);
+                for (std::size_t i = 0; i < n; ++i)
+                    (*chunks_[i / kChunk].load())[i % kChunk].reset();
+                for (std::atomic<Chunk*>& c : chunks_)
+                    delete c.exchange(nullptr);
+            }
+
+            class Iterator
+            {
+            public:
+                Iterator(const FaceList* list, std::size_t i) : list_(list), i_(i) {}
+                std::unique_ptr<Face>& operator*() const { return (*list_)[i_]; }
+                Iterator& operator++()
+                {
+                    ++i_;
+                    return *this;
+                }
+                bool operator!=(const Iterator& o) const { return i_ != o.i_; }
+
+            private:
+                const FaceList* list_;
+                std::size_t i_;
+            };
+            Iterator begin() const { return Iterator(this, 0); }
+            Iterator end() const { return Iterator(this, size()); }
+
+        private:
+            using Chunk = std::array<std::unique_ptr<Face>, kChunk>;
+            std::array<std::atomic<Chunk*>, kChunks> chunks_{};
+            std::atomic<std::size_t> count_{0};
+        };
+
+        // What the threads of a text system share: the fonts, FreeType, the glyph atlases, the distance-field maker,
+        // the rendering asked for. FreeType's library and faces are not thread-safe: every call into them - which
+        // happens only where a glyph is not in the atlas yet, a face is added, or the rendering changes - holds
+        // ftMutex (recursive: a glyph's rasterization may find its outline through another call that takes it).
+        struct SharedText
+        {
+            SharedText(TextureRegistry& textures, const FreeTypeDesc& desc)
+                : atlas(textures, GlyphAtlasDesc{desc.atlasPageSize, desc.atlasMaxPages, 1}),
+                  colorAtlas(textures, GlyphAtlasDesc{std::min(desc.atlasPageSize, 1024), 2, 1, TextureFormat::RGBA8}),
+                  fieldAtlas(textures, GlyphAtlasDesc{desc.atlasPageSize, 2, 1, TextureFormat::RGBA8, TextureFlags_DistanceField}),
+                  fields(FieldMakerDesc{desc.fieldThreads, desc.fieldCacheDirectory}), pending(desc.rendering), applied(desc.rendering)
+            {
+            }
+            ~SharedText()
+            {
+                faces.clear();   // before the library that owns them
+                if (ft)
+                    FT_Done_FreeType(ft);
+            }
+
+            std::recursive_mutex ftMutex;   // FreeType, the face list's growth, files, fallbacks, `applied`
+            std::mutex fieldsMutex;         // the field maker: one batch at a time
+            mutable std::mutex renderingMutex;   // `pending`
+            std::atomic<std::uint64_t> pendingSerial{0};   // changes with `pending`: a batch start reads it only then
+            FT_Library ft = nullptr;
+            hb_unicode_funcs_t* unicode = nullptr;
+            FaceList faces;
+            std::unordered_map<std::string, std::weak_ptr<const MappedFile>> files;
+            std::vector<std::uint16_t> fallbacks;
+            std::atomic<std::uint64_t> fallbackGeneration{0};   // each thread takes `fallbacks` again when it changes
+            std::atomic<int> bitmapFaces{0};
+            GlyphAtlas atlas;
+            GlyphAtlas colorAtlas;   // RGBA8: color glyphs
+            GlyphAtlas fieldAtlas;   // RGBA8: distance fields (one per glyph, every size)
+            FieldMaker fields;
+            TextRendering pending;   // SetRendering's: each thread takes it at its next batch start
+            TextRendering applied;   // what FreeType's library and the atlas are set up for (the first thread to take a
+            bool appliedSet = false; // change applies it)
+            std::uint64_t appliedSerial = 0;   // the pendingSerial `applied` came with: an older one never replaces it
+            const std::uint64_t serial = NextSerial();   // TileGeneration: this text system's
+            std::atomic<std::uint64_t> layoutSerial{serial << 32};   // TextMetrics::layout (unique among the text systems too)
+        };
+
+        // One thread's text system: the per-thread state - the shaping buffer, the layouts with their placed glyphs and
+        // motion, the draw notes, scratch - over a SharedText. ThreadedTextSystem gives every thread its own.
+        class FreeTypeTextSystem final : public TextSystem
+        {
+            friend class ThreadedTextSystem;   // calls it directly (no second virtual call)
+
+        public:
+            explicit FreeTypeTextSystem(SharedText& shared)
+                : shared_(shared), bitmapFaces_(shared.bitmapFaces), ft_(shared.ft), unicode_(shared.unicode), faces_(shared.faces),
+                  files_(shared.files), atlas_(shared.atlas), colorAtlas_(shared.colorAtlas), fieldAtlas_(shared.fieldAtlas),
+                  fields_(shared.fields), serial_(shared.serial)
+            {
+                // (rendering_: Init, under the locks - SetRendering may be changing `pending` on another thread meanwhile)
             }
 
             ~FreeTypeTextSystem() override
             {
-                faces_.clear();   // before the library that owns them
                 if (buffer_)
                     hb_buffer_destroy(buffer_);
-                if (ft_)
-                    FT_Done_FreeType(ft_);
             }
 
             bool Init()
             {
-                if (FT_Init_FreeType(&ft_) != 0)
-                {
-                    ft_ = nullptr;
-                    return false;
-                }
                 buffer_ = hb_buffer_create();
-                unicode_ = hb_unicode_funcs_get_default();
-                ApplyRendering();
+                {
+                    std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);
+                    if (shared_.appliedSet)
+                    {
+                        rendering_ = shared_.applied;   // a later thread: the rendering the atlas holds now
+                        pendingSerial_ = shared_.appliedSerial;
+                    }
+                    else
+                    {
+                        std::lock_guard<std::mutex> pendingLock(shared_.renderingMutex);   // the first: the one asked for
+                        rendering_ = shared_.pending;
+                        pendingSerial_ = shared_.pendingSerial.load(std::memory_order_relaxed);
+                    }
+                }
+                ApplyRendering(false);
+                RefreshFallbacks();
                 return hb_buffer_allocation_successful(buffer_) != 0;
             }
 
@@ -454,6 +569,7 @@ namespace esia::text
             {
                 if (!path)
                     return 0;
+                std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);   // the face list, the files, FreeType
                 if (std::unique_ptr<detail::PlatformFace> platform = detail::OpenPlatformFace(path))
                     return AddPlatformFace(std::move(platform));
                 // the faces of a collection (the CJK fonts of a system's fallback chain: 20 MB and more) share one copy
@@ -469,17 +585,41 @@ namespace esia::text
                 return AddFace(std::move(blob), nullptr, 0, faceIndex);
             }
 
-            FontId AddFontMemory(const void* data, std::size_t size, int faceIndex) override { return AddFace(nullptr, data, size, faceIndex); }
+            FontId AddFontMemory(const void* data, std::size_t size, int faceIndex) override
+            {
+                std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);
+                return AddFace(nullptr, data, size, faceIndex);
+            }
 
             void AddFallback(FontId font) override
             {
-                if (font == 0 || font > faces_.size())
+                {
+                    std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);
+                    if (font == 0 || font > faces_.size())
+                        return;
+                    const std::uint16_t face = (std::uint16_t)(font - 1);
+                    std::vector<std::uint16_t>& chain = shared_.fallbacks;
+                    if (std::find(chain.begin(), chain.end(), face) != chain.end())
+                        return;
+                    chain.push_back(face);
+                    shared_.fallbackGeneration.fetch_add(1, std::memory_order_acq_rel);
+                }
+                RefreshFallbacks();   // this thread at once; the others at their next batch start
+            }
+
+            // The fallback chain as it is now, when another was added since this thread took it: texts laid out before
+            // may pick other fonts now.
+            void RefreshFallbacks()
+            {
+                const std::uint64_t generation = shared_.fallbackGeneration.load(std::memory_order_acquire);
+                if (generation == fallbackGeneration_)
                     return;
-                const std::uint16_t face = (std::uint16_t)(font - 1);
-                if (std::find(fallbacks_.begin(), fallbacks_.end(), face) != fallbacks_.end())
-                    return;
-                fallbacks_.push_back(face);
-                layouts_.clear();   // texts laid out before may pick other fonts now
+                {
+                    std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);
+                    fallbacks_ = shared_.fallbacks;
+                }
+                fallbackGeneration_ = generation;
+                layouts_.clear();
                 lastLayout_ = nullptr;   // it was one of them
                 layoutFront_.fill(nullptr);
                 bySerial_.fill({});
@@ -488,11 +628,12 @@ namespace esia::text
 
             // ------------------------------------------------------------------ frame
             // tiles under keys with the top bit set: a glyph's key never has it (faces stay far below 2^15)
-            const GlyphSlot* FindTile(std::uint64_t key) override { return atlas_.Find(key | (1ull << 63)); }
+            const GlyphSlot* FindTile(std::uint64_t key) override { return Look(atlas_, key | (1ull << 63)); }
             const GlyphSlot* AddTile(std::uint64_t key, const GlyphBitmap& bitmap) override
             {
-                return atlas_.Add(key | (1ull << 63), bitmap, Rect());
+                return Put(atlas_, key | (1ull << 63), bitmap, Rect());
             }
+            // (a Painter keeps the tiles it found while this stays: pinned by the batch, InBatch)
             std::uint64_t TileGeneration() override { return serial_ << 32 | ((std::uint64_t)atlas_.Resets() + 1u); }
 
             // ---- draws done again (DrawNote)
@@ -503,7 +644,7 @@ namespace esia::text
             bool ReplayDraws(std::span<const DrawNote> notes) override
             {
                 if (!CanReplayDraws(notes))
-                    return false;
+                    return false;   // (the draws kept point into the generations the batch pins: InBatch)
                 for (const DrawNote& n : notes)
                 {
                     Layout& l = *bySerial_[n.layout & (kSerialSlots - 1)].layout;
@@ -550,6 +691,107 @@ namespace esia::text
                 return true;
             }
 
+            // ---- what this thread found in the atlases, found again without their lock: valid for an atlas's current
+            // generation, which this thread's batch pins once (PinIfCurrent) before a slot of it is handed out again
+            struct AtlasFront
+            {
+                std::unordered_map<std::uint64_t, const GlyphSlot*, IntHash> slots;
+                int generation = -1;            // GlyphAtlas::Resets() the slots belong to
+                std::uint64_t pinnedIn = 0;     // the batch (ThreadBatchEpoch) that pinned that generation
+                const void* held = nullptr;     // the generation this thread pinned (GlyphAtlas::PinIfCurrent)
+
+                void Reset(int to)
+                {
+                    slots.clear();   // the atlas started over: these are gone
+                    generation = to;
+                    pinnedIn = 0;
+                    held = nullptr;
+                }
+            };
+
+            AtlasFront& FrontOf(const GlyphAtlas& atlas) { return &atlas == &atlas_ ? fronts_[0] : &atlas == &colorAtlas_ ? fronts_[1] : fronts_[2]; }
+
+            const GlyphSlot* Look(GlyphAtlas& atlas, std::uint64_t key)
+            {
+                AtlasFront& front = FrontOf(atlas);
+                const int generation = atlas.Resets();
+                if (generation != front.generation)
+                    front.Reset(generation);
+                if (const auto it = front.slots.find(key); it != front.slots.end())
+                {
+                    const std::uint64_t batch = ThreadBatchEpoch();
+                    if (front.pinnedIn == batch)
+                        return it->second;
+                    if (atlas.PinIfCurrent(generation, front.held))
+                    {
+                        front.pinnedIn = batch;
+                        return it->second;
+                    }
+                    front.Reset(-1);   // it started over meanwhile
+                }
+                const GlyphSlot* slot = atlas.Find(key);   // (pins the generation it comes from)
+                Remember(atlas, front, generation, key, slot);
+                return slot;
+            }
+
+            const GlyphSlot* Put(GlyphAtlas& atlas, std::uint64_t key, const GlyphBitmap& bitmap, const Rect& ink)
+            {
+                AtlasFront& front = FrontOf(atlas);
+                const int generation = front.generation;
+                const GlyphSlot* slot = atlas.Add(key, bitmap, ink);   // (pins the generation it goes into)
+                Remember(atlas, front, generation, key, slot);
+                return slot;
+            }
+
+            // Before anything is drawn: the calling thread's batch open, and the atlases' generations current at its start
+            // pinned in it - once a batch, whoever began it (NewFrame, a DrawQueue, BeginThreadBatch, or this: text drawn
+            // outside a batch begins one) -, so that the quads, tiles and draws this thread kept may be drawn again in it
+            // without a lookup. Called where drawing enters the text system - the dispatcher's drawing calls, and once for
+            // a Painter's lifetime (ThreadSystem) - not on every call of a Painter's.
+            void InBatch()
+            {
+                if (pinnedEpoch_ == ThreadBatchEpoch()) [[likely]]
+                    return;
+                if (!InThreadBatch())
+                    BeginThreadBatch();
+                PinBatch();
+            }
+
+            void PinBatch()
+            {
+                (void)PinCurrent(atlas_);
+                (void)PinCurrent(colorAtlas_);
+                (void)PinCurrent(fieldAtlas_);
+                pinnedEpoch_ = ThreadBatchEpoch();
+            }
+
+            // The atlas's current generation, pinned in this batch (once a batch): what was kept of it may be used again.
+            int PinCurrent(GlyphAtlas& atlas)
+            {
+                AtlasFront& front = FrontOf(atlas);
+                const std::uint64_t batch = ThreadBatchEpoch();
+                for (;;)
+                {
+                    const int generation = atlas.Resets();
+                    if (generation != front.generation)
+                        front.Reset(generation);
+                    if (front.pinnedIn == batch || atlas.PinIfCurrent(generation, front.held))
+                    {
+                        front.pinnedIn = batch;
+                        return generation;
+                    }
+                }
+            }
+
+            // A slot the atlas gave, kept when it is of the generation the front holds (not one a switch made since)
+            void Remember(const GlyphAtlas& atlas, AtlasFront& front, int generation, std::uint64_t key, const GlyphSlot* slot)
+            {
+                if (!slot || generation < 0 || atlas.Resets() != generation || front.generation != generation)
+                    return;
+                front.slots.insert_or_assign(key, slot);
+                front.pinnedIn = ThreadBatchEpoch();
+            }
+
             // A layout leaving the cache (or laid out again): its serial finds it no more
             void Forget(Layout& layout)
             {
@@ -559,22 +801,43 @@ namespace esia::text
                 layout.metrics.layout = 0;
             }
 
-            void SetRendering(const TextRendering& rendering) override { pending_ = rendering; }
-            TextRendering Rendering() const override { return pending_; }
+            void SetRendering(const TextRendering& rendering) override
+            {
+                std::lock_guard<std::mutex> lock(shared_.renderingMutex);
+                shared_.pending = rendering;
+                shared_.pendingSerial.fetch_add(1, std::memory_order_release);
+            }
+            TextRendering Rendering() const override
+            {
+                std::lock_guard<std::mutex> lock(shared_.renderingMutex);
+                return shared_.pending;
+            }
 
             void NewFrame(const RasterParams& params) override
             {
+                TextRendering pending = rendering_;
+                if (shared_.pendingSerial.load(std::memory_order_acquire) != pendingSerial_)
+                {
+                    // the rendering with its serial (changed together under the lock: ApplyRendering orders by it)
+                    std::lock_guard<std::mutex> lock(shared_.renderingMutex);
+                    pending = shared_.pending;
+                    pendingSerial_ = shared_.pendingSerial.load(std::memory_order_relaxed);
+                }
+                // This thread's batch start: its previous frame was rendered, what it pinned goes (esia/core/lease.hpp) -
+                // but for the atlases' current generations, which stay pinned unless they start over now (another
+                // rendering does that below: then every pin goes, and the atlas starts over in place as it always did).
+                BeginThreadBatch(pending == rendering_);
+                RefreshFallbacks();
                 params_ = params;
                 if (!(params_.pixelsPerUnit > 0.0f))
                     params_.pixelsPerUnit = 1.0f;
-                if (!(pending_ == rendering_))
+                if (!(pending == rendering_))
                 {
                     // another rendering: every glyph is rasterized again, and the layouts are built again when the
                     // advances change with it
                     const bool advances = HintedAdvances();
-                    rendering_ = pending_;
-                    ApplyRendering();
-                    atlas_.StartOver();
+                    rendering_ = pending;
+                    ApplyRendering(true);
                     hintedAdvanceCache_.clear();
                     ++drawGeneration_;
                     if (advances || HintedAdvances())
@@ -601,6 +864,7 @@ namespace esia::text
                 atlas_.BeginFrame();
                 colorAtlas_.BeginFrame();
                 fieldAtlas_.BeginFrame();
+                PinBatch();   // (after any start-over: the generations this batch draws from)
                 const std::uint64_t resets[3] = {(std::uint64_t)atlas_.Resets(), (std::uint64_t)colorAtlas_.Resets(), (std::uint64_t)fieldAtlas_.Resets()};
                 if (std::memcmp(resets, lastResets_, sizeof(resets)) != 0)
                 {
@@ -648,6 +912,9 @@ namespace esia::text
                     out.push_back({0, 0.0f});
                     return;
                 }
+                std::unique_lock<std::recursive_mutex> bitmapLock(shared_.ftMutex, std::defer_lock);
+                if (bitmapFaces_ > 0)
+                    bitmapLock.lock();   // a bitmap font changes while it is shaped (as in GetLayout)
                 Itemize((std::uint16_t)(font.id - 1), text);
                 Shape(text, font.size);
                 BuildClusters(text);
@@ -818,6 +1085,8 @@ namespace esia::text
                 // same offsets, the same quads wherever the text is
                 const float ox = FloorPx(pos.x * rs + (snap ? 0.5f : 0.0f)), oy = FloorPx(pos.y * rs + (snap ? 0.5f : 0.0f));
                 const float fx = snap ? 0.0f : pos.x * rs - ox, fy = snap ? 0.0f : pos.y * rs - oy;
+                // (the quads kept for these offsets point into the atlases' current generations, which this thread's
+                // batch pinned at its start - PinBatch; a start-over since makes them another generation's)
                 const std::uint64_t generation = (((std::uint64_t)atlas_.Resets() << 32) | (std::uint32_t)colorAtlas_.Resets()) + 1u;
                 if (set.generation != generation || set.em != em || set.scale != scale || set.fx != fx || set.fy != fy || set.outline != outlineQ)
                 {
@@ -1061,11 +1330,12 @@ namespace esia::text
                     const PlacedGlyph& g = layout.glyphs[i];
                     if (g.glyph == kNoGlyph || !Outlined(g.face))
                         continue;
-                    if (!(fieldSlots_[i] = fieldAtlas_.Find(FieldKey(g.face, g.glyph))))
+                    if (!(fieldSlots_[i] = Look(fieldAtlas_, FieldKey(g.face, g.glyph))))
                         fieldMissing_.push_back(i);
                 }
                 if (fieldMissing_.empty())
                     return;
+                std::lock_guard<std::mutex> fieldsLock(shared_.fieldsMutex);   // the maker: one batch at a time
                 // The fields of the text's new glyphs, made together (a text that appears with many: the hitch of its
                 // frame): their outlines read here (FreeType's faces belong to this thread), handed to the workers as
                 // they come, made by them and this thread at once; then packed in the order the passes meet them, as
@@ -1087,7 +1357,7 @@ namespace esia::text
                 fieldBatch_.clear();
                 fieldBatchKeys_.clear();
                 for (const std::size_t i : fieldMissing_)
-                    fieldSlots_[i] = fieldAtlas_.Find(FieldKey(layout.glyphs[i].face, layout.glyphs[i].glyph));
+                    fieldSlots_[i] = Look(fieldAtlas_, FieldKey(layout.glyphs[i].face, layout.glyphs[i].glyph));
             }
 
             static std::uint64_t FieldKey(std::uint16_t face, std::uint16_t glyph) { return ((std::uint64_t)face << 16) | glyph; }
@@ -1095,6 +1365,7 @@ namespace esia::text
             // The glyph's design outline in field pixels (kFieldEm per em), y down: what its field is made from.
             void FieldShape(std::uint16_t face, std::uint16_t glyph, GlyphShape& shape)
             {
+                std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);
                 Face& f = *faces_[face];
                 shape.Clear();
                 if (f.platform)
@@ -1130,8 +1401,8 @@ namespace esia::text
                 GlyphBitmap none;   // larger than a field may be, or than a page: cached as empty
                 none.channels = 4;
                 none.sdf = true;
-                if (!fieldAtlas_.Add(key, field ? *field : none, ink))
-                    fieldAtlas_.Add(key, none, Rect());
+                if (!Put(fieldAtlas_, key, field ? *field : none, ink))
+                    Put(fieldAtlas_, key, none, Rect());
             }
 
             void DrawOutline(DrawList& dl, FontRef font, Vec2 pos, const TextOutline& outline, std::string_view text, float wrapWidth, std::uint32_t flags,
@@ -1416,6 +1687,9 @@ namespace esia::text
             {
                 if (font.id == 0 || font.id > faces_.size() || !(font.size > 0.0f) || !outline.Visible())
                     return;
+                std::unique_lock<std::recursive_mutex> bitmapLock(shared_.ftMutex, std::defer_lock);
+                if (bitmapFaces_ > 0)
+                    bitmapLock.lock();   // a bitmap font's characters come from FreeType
                 const std::uint16_t face = PickFace((std::uint16_t)(font.id - 1), codepoint, -1);
                 hb_codepoint_t glyph = 0;
                 if (!hb_font_get_nominal_glyph(faces_[face]->hb, codepoint, &glyph))
@@ -1441,6 +1715,9 @@ namespace esia::text
             {
                 if (font.id == 0 || font.id > faces_.size() || !(font.size > 0.0f) || color.a <= 0.0f)
                     return;
+                std::unique_lock<std::recursive_mutex> bitmapLock(shared_.ftMutex, std::defer_lock);
+                if (bitmapFaces_ > 0)
+                    bitmapLock.lock();   // a bitmap font's characters come from FreeType
                 const std::uint16_t face = PickFace((std::uint16_t)(font.id - 1), codepoint, -1);
                 hb_codepoint_t glyph = 0;
                 if (!hb_font_get_nominal_glyph(faces_[face]->hb, codepoint, &glyph))
@@ -1778,8 +2055,15 @@ namespace esia::text
                         s->classScore = 0;
                     }
                     Forget(layout);   // (before BuildLayout, which sets its metrics)
-                    BuildLayout(font, text, wrapWidth, flags, layout);
-                    layout.metrics.layout = ++layoutSerial_;
+                    {
+                        // a bitmap font's strike and HarfBuzz font change while it is laid out (Snapped), and FreeType
+                        // gives its characters: one thread at a time
+                        std::unique_lock<std::recursive_mutex> lock(shared_.ftMutex, std::defer_lock);
+                        if (bitmapFaces_ > 0)
+                            lock.lock();
+                        BuildLayout(font, text, wrapWidth, flags, layout);
+                    }
+                    layout.metrics.layout = shared_.layoutSerial.fetch_add(1, std::memory_order_relaxed) + 1;
                     bySerial_[layout.metrics.layout & (kSerialSlots - 1)] = {layout.metrics.layout, &layout};
                 }
                 layout.lastFrame = frame_;
@@ -2214,6 +2498,35 @@ namespace esia::text
                 lineInfo_.push_back(li);
             }
 
+            // What a thread rasterizes into the atlas every thread shares is of the rendering the atlas holds (`applied`):
+            // a thread behind it - another took a newer one since this one's batch start - rasterizes with that one, not
+            // its own, so a key never holds an old rendering's glyph for everyone. Its own layouts follow at its next
+            // batch start. (ftMutex held: `applied` is read under it.)
+            class AtlasRendering
+            {
+            public:
+                explicit AtlasRendering(FreeTypeTextSystem& s) : s_(s), behind_(s.shared_.appliedSet && !(s.shared_.applied == s.rendering_))
+                {
+                    if (behind_)
+                    {
+                        own_ = s_.rendering_;
+                        s_.rendering_ = s_.shared_.applied;
+                    }
+                }
+                ~AtlasRendering()
+                {
+                    if (behind_)
+                        s_.rendering_ = own_;
+                }
+                AtlasRendering(const AtlasRendering&) = delete;
+                AtlasRendering& operator=(const AtlasRendering&) = delete;
+
+            private:
+                FreeTypeTextSystem& s_;
+                const bool behind_;
+                TextRendering own_{};
+            };
+
             // The atlas slot of a glyph at `emPixels` (physical pixels per em) and pen phase `phase` (quarter pixels),
             // rasterized from the unhinted outline on first use.
             // A glyph at `emPixels`, its pen `phase` quarter pixels right; yPhase >= 0: a glyph in motion (smooth motion),
@@ -2232,8 +2545,10 @@ namespace esia::text
                 if (faces_[face]->colorLayers)
                     if (const GlyphSlot* s = ColrGlyph(face, glyph, key, phase))
                         return s;
-                if (const GlyphSlot* s = atlas_.Find(key))
+                if (const GlyphSlot* s = Look(atlas_, key))
                     return s;
+                std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);   // FreeType: a new glyph
+                const AtlasRendering atlasRendering(*this);
                 const bool freetype = LoadOutline(face, glyph, (float)q / 16.0f, moving) && rendering_.rasterizer == GlyphRasterizer::FreeType;
                 const Vec2 offset(0.25f * (float)phase, 0.25f * (float)std::max(yPhase, 0));
                 const bool rasterized = atlas_.Lcd() ? (freetype && RenderLcdWithFreeType(*faces_[face], phase, std::max(yPhase, 0), bitmap_)) ||
@@ -2242,8 +2557,8 @@ namespace esia::text
                                                            RasterizeGray(outline_, offset, bitmap_);
                 if (!rasterized)
                     bitmap_ = GlyphBitmap{};   // larger than the rasterizer takes: cached as empty, not retried every frame
-                const GlyphSlot* s = atlas_.Add(key, bitmap_, outline_.Bounds());
-                return s ? s : atlas_.Add(key, GlyphBitmap{}, Rect());   // larger than a page: empty too
+                const GlyphSlot* s = Put(atlas_, key, bitmap_, outline_.Bounds());
+                return s ? s : Put(atlas_, key, GlyphBitmap{}, Rect());   // larger than a page: empty too
             }
 
             // The glyph's outline at `emPixels` into outline_ (pixels, y down, the pen at the origin): the design's, or, with
@@ -2286,23 +2601,41 @@ namespace esia::text
             // FreeType's settings for the rendering: the TrueType interpreter, stem darkening, the LCD filter; the glyph
             // pages' kind (grayscale or sub-pixel). Faces request their size again afterwards (a size's prepared hints
             // belong to the interpreter that ran them).
-            void ApplyRendering()
+            // The library's part once per change, by the first thread that starts a batch with it (`startOver`: the
+            // glyphs drawn so far go too); this thread's pens every time. A thread that took an older change than the one
+            // applied (two changes in a row, taken by two threads in the other order) takes the applied one instead: the
+            // atlas never goes back to an older rendering.
+            void ApplyRendering(bool startOver)
             {
-                FT_UInt interpreter = rendering_.interpreter == TrueTypeInterpreter::V35 ? TT_INTERPRETER_VERSION_35 : TT_INTERPRETER_VERSION_40;
-                FT_Property_Set(ft_, "truetype", "interpreter-version", &interpreter);
-                FT_Bool noDarkening = rendering_.stemDarkening ? 0 : 1;
-                FT_Property_Set(ft_, "cff", "no-stem-darkening", &noDarkening);
-                FT_Property_Set(ft_, "autofitter", "no-stem-darkening", &noDarkening);
-                for (const std::unique_ptr<Face>& f : faces_)
-                    f->sizeSet = 0;
-                const bool lcd = rendering_.subpixel != SubpixelLayout::None;
-                // a FreeType without FT_CONFIG_OPTION_SUBPIXEL_RENDERING renders LCD glyphs its own way (Harmony) and
-                // has no filters: the call fails and changes nothing
-                const FT_LcdFilter filters[] = {FT_LCD_FILTER_DEFAULT, FT_LCD_FILTER_LIGHT, FT_LCD_FILTER_NONE};
-                FT_Library_SetLcdFilter(ft_, filters[(int)rendering_.lcdFilter]);
-                atlas_.Reformat(lcd ? TextureFormat::RGBA8 : TextureFormat::Alpha8, lcd ? TextureFlags_LcdCoverage : TextureFlags_None);
+                {
+                    std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);
+                    if (shared_.appliedSet && pendingSerial_ < shared_.appliedSerial)
+                        rendering_ = shared_.applied;
+                    if (!shared_.appliedSet || !(shared_.applied == rendering_))
+                    {
+                        FT_UInt interpreter = rendering_.interpreter == TrueTypeInterpreter::V35 ? TT_INTERPRETER_VERSION_35 : TT_INTERPRETER_VERSION_40;
+                        FT_Property_Set(ft_, "truetype", "interpreter-version", &interpreter);
+                        FT_Bool noDarkening = rendering_.stemDarkening ? 0 : 1;
+                        FT_Property_Set(ft_, "cff", "no-stem-darkening", &noDarkening);
+                        FT_Property_Set(ft_, "autofitter", "no-stem-darkening", &noDarkening);
+                        for (const std::unique_ptr<Face>& f : faces_)
+                            f->sizeSet = 0;
+                        // a FreeType without FT_CONFIG_OPTION_SUBPIXEL_RENDERING renders LCD glyphs its own way (Harmony)
+                        // and has no filters: the call fails and changes nothing
+                        const FT_LcdFilter filters[] = {FT_LCD_FILTER_DEFAULT, FT_LCD_FILTER_LIGHT, FT_LCD_FILTER_NONE};
+                        FT_Library_SetLcdFilter(ft_, filters[(int)rendering_.lcdFilter]);
+                        const bool subpixel = rendering_.subpixel != SubpixelLayout::None;
+                        atlas_.Reformat(subpixel ? TextureFormat::RGBA8 : TextureFormat::Alpha8, subpixel ? TextureFlags_LcdCoverage : TextureFlags_None);
+                        if (startOver && shared_.appliedSet)
+                            atlas_.StartOver();
+                        shared_.applied = rendering_;
+                        shared_.appliedSerial = std::max(shared_.appliedSerial, pendingSerial_);
+                        shared_.appliedSet = true;
+                    }
+                }
                 // hinting across: the classic interpreter, the autohinter (not for LCD targets: it leaves stems alone
                 // across there, so color fringes stay even)
+                const bool lcd = rendering_.subpixel != SubpixelLayout::None;
                 const bool both = (rendering_.hinting == Hinting::Auto && !lcd) ||
                                   (rendering_.hinting == Hinting::Full && rendering_.interpreter == TrueTypeInterpreter::V35);
                 wholePixelPens_ = both || HintedAdvances();
@@ -2358,6 +2691,7 @@ namespace esia::text
                 const std::uint64_t key = ((std::uint64_t)face << 48) | ((std::uint64_t)glyph << 32) | size;
                 if (const auto it = hintedAdvanceCache_.find(key); it != hintedAdvanceCache_.end())
                     return it->second;
+                std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);
                 Face& f = *faces_[face];
                 FT_Fixed advance = 0;   // 16.16 pixels
                 int px = 0;
@@ -2439,21 +2773,24 @@ namespace esia::text
                 const std::uint64_t key = ((std::uint64_t)face << 48) | ((std::uint64_t)glyph << 32) | (1ull << 31) |
                                           (moving ? (1ull << 30) | ((std::uint64_t)(yPhase & 3) << 28) : 0ull) | ((std::uint64_t)(widthQ & 0xFF) << 20) |
                                           (q << 2) | (std::uint64_t)(phase & 3);
-                if (const GlyphSlot* s = atlas_.Find(key))
+                if (const GlyphSlot* s = Look(atlas_, key))
                     return s;
+                std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);
+                const AtlasRendering atlasRendering(*this);
                 (void)LoadOutline(face, glyph, (float)q / 16.0f, moving);
                 if (!RasterizeGrown(outline_, Vec2(0.25f * (float)phase, 0.25f * (float)std::max(yPhase, 0)), (float)widthQ / 8.0f, bitmap_))
                     bitmap_ = GlyphBitmap{};
-                const GlyphSlot* s = atlas_.Add(key, bitmap_, outline_.Bounds());
-                return s ? s : atlas_.Add(key, GlyphBitmap{}, Rect());
+                const GlyphSlot* s = Put(atlas_, key, bitmap_, outline_.Bounds());
+                return s ? s : Put(atlas_, key, GlyphBitmap{}, Rect());
             }
 
             // A COLR color glyph (a vector emoji) under the gray glyph's `key` (size and phase), painted on first use; null
             // when `glyph` has no colors (the font's digits, its space): an outline like any other.
             const GlyphSlot* ColrGlyph(std::uint16_t face, std::uint16_t glyph, std::uint64_t key, int phase)
             {
-                if (const GlyphSlot* s = colorAtlas_.Find(key))
+                if (const GlyphSlot* s = Look(colorAtlas_, key))
                     return s;
+                std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);
                 FT_Face ft = faces_[face]->ft;
                 if (!detail::IsColrGlyph(ft, glyph))
                     return nullptr;
@@ -2464,8 +2801,8 @@ namespace esia::text
                     bitmap_ = GlyphBitmap{0, 0, 0, 0, {}, 4};   // larger than the painter takes: cached as empty
                     ink = Rect();
                 }
-                const GlyphSlot* s = colorAtlas_.Add(key, bitmap_, ink);
-                return s ? s : colorAtlas_.Add(key, GlyphBitmap{0, 0, 0, 0, {}, 4}, Rect());   // larger than a page: empty
+                const GlyphSlot* s = Put(colorAtlas_, key, bitmap_, ink);
+                return s ? s : Put(colorAtlas_, key, GlyphBitmap{0, 0, 0, 0, {}, 4}, Rect());   // larger than a page: empty
             }
 
             // A color glyph (emoji) at `emPixels`: the bitmap of the nearest strike at or above that size (the largest
@@ -2475,8 +2812,9 @@ namespace esia::text
             {
                 const std::uint64_t q = (std::uint64_t)std::min(emPixels * 4.0f + 0.5f, 134217727.0f);   // 1/4 px
                 const std::uint64_t key = ((std::uint64_t)face << 48) | ((std::uint64_t)glyph << 32) | q;
-                if (const GlyphSlot* s = colorAtlas_.Find(key))
+                if (const GlyphSlot* s = Look(colorAtlas_, key))
                     return s;
+                std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);
                 FT_Face ft = faces_[face]->ft;
                 int strike = -1;
                 float strikePx = 0.0f;
@@ -2522,8 +2860,8 @@ namespace esia::text
                     else
                         bitmap_ = GlyphBitmap{0, 0, 0, 0, {}, 4};
                 }
-                const GlyphSlot* s = colorAtlas_.Add(key, bitmap_, ink);
-                return s ? s : colorAtlas_.Add(key, GlyphBitmap{0, 0, 0, 0, {}, 4}, Rect());   // larger than a page: empty
+                const GlyphSlot* s = Put(colorAtlas_, key, bitmap_, ink);
+                return s ? s : Put(colorAtlas_, key, GlyphBitmap{0, 0, 0, 0, {}, 4}, Rect());   // larger than a page: empty
             }
 
             // A color bitmap glyph whose PNG FreeType cannot decode (built without libpng, as Esia's bundled FreeType is):
@@ -2692,15 +3030,16 @@ namespace esia::text
                 const std::uint64_t q = (std::uint64_t)(times * StrikePx(f, strike)) * 16u;
                 const std::uint64_t key = ((std::uint64_t)face << 48) | ((std::uint64_t)glyph << 32) |
                                           (outlineQ ? (1ull << 31) | ((std::uint64_t)(outlineQ & 0xFF) << 22) : 0u) | (std::min<std::uint64_t>(q, 1048575u) << 2);
-                if (const GlyphSlot* s = atlas_.Find(key))
+                if (const GlyphSlot* s = Look(atlas_, key))
                     return s;
+                std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);
                 Rect ink;
                 if (!BitmapCoverage(f, glyph, strike, times, bitmap_, ink))
                     bitmap_ = GlyphBitmap{};
                 if (outlineQ > 0)
                     GrowPixels(bitmap_, std::max(1, (int)(outlineQ / 8.0f + 0.5f)));
-                const GlyphSlot* s = atlas_.Add(key, bitmap_, ink);
-                return s ? s : atlas_.Add(key, GlyphBitmap{}, Rect());
+                const GlyphSlot* s = Put(atlas_, key, bitmap_, ink);
+                return s ? s : Put(atlas_, key, GlyphBitmap{}, Rect());
             }
 
             // The glyph's bitmap at `strike` as 8-bit coverage, scaled `times` (nearest neighbour), with an empty pixel
@@ -2810,18 +3149,20 @@ namespace esia::text
                 return funcs;
             }
 
-            int bitmapFaces_ = 0;                  // bitmap fonts loaded
+            SharedText& shared_;
+            std::atomic<int>& bitmapFaces_;        // bitmap fonts loaded
             float layoutPixelsPerUnit_ = 0.0f;     // the density the layouts were built at (bitmap fonts snap to it)
-            FT_Library ft_ = nullptr;
+            FT_Library& ft_;
             hb_buffer_t* buffer_ = nullptr;
-            hb_unicode_funcs_t* unicode_ = nullptr;
-            std::vector<std::unique_ptr<Face>> faces_;   // FontId - 1
-            std::unordered_map<std::string, std::weak_ptr<const MappedFile>> files_;   // AddFontFile's, by path
-            std::vector<std::uint16_t> fallbacks_;
-            GlyphAtlas atlas_;
-            GlyphAtlas colorAtlas_;   // RGBA8: color glyphs
-            GlyphAtlas fieldAtlas_;   // RGBA8: distance fields (one per glyph, every size)
-            FieldMaker fields_;       // the fields of new glyphs: worker threads, the cache on disk
+            hb_unicode_funcs_t*& unicode_;
+            FaceList& faces_;   // FontId - 1
+            std::unordered_map<std::string, std::weak_ptr<const MappedFile>>& files_;   // AddFontFile's, by path
+            std::vector<std::uint16_t> fallbacks_;    // this thread's copy of SharedText::fallbacks
+            std::uint64_t fallbackGeneration_ = 0;    // ... the generation it is of
+            GlyphAtlas& atlas_;
+            GlyphAtlas& colorAtlas_;   // RGBA8: color glyphs
+            GlyphAtlas& fieldAtlas_;   // RGBA8: distance fields (one per glyph, every size)
+            FieldMaker& fields_;       // the fields of new glyphs: worker threads, the cache on disk
             struct FieldNeed
             {
                 std::uint64_t key;
@@ -2831,7 +3172,7 @@ namespace esia::text
             std::unordered_set<std::uint64_t, IntHash> fieldBatchKeys_;   // ... their keys
             std::vector<const GlyphSlot*> fieldSlots_;                     // DrawShapes: each glyph's field
             std::vector<std::size_t> fieldMissing_;                        // ... the glyphs without one yet
-            const std::uint64_t serial_ = NextSerial();   // TileGeneration: this text system's
+            const std::uint64_t serial_;   // TileGeneration: this text system's
             RasterParams params_;
             std::uint64_t frame_ = 0;
             std::unordered_map<std::uint64_t, Layout, IntHash> layouts_;
@@ -2863,7 +3204,8 @@ namespace esia::text
             GlyphBitmap bitmap_;
 
             // TextRendering: in use, and asked for (SetRendering; it takes over at the next NewFrame)
-            TextRendering rendering_, pending_;
+            TextRendering rendering_;   // this thread's (it takes SharedText::pending at its batch starts)
+            std::uint64_t pendingSerial_ = 0;   // ... as of this SharedText::pendingSerial
             // draws done again (DrawNote): the layouts by serial (direct: a serial whose slot another took is not found,
             // and its draw is done again rather than replayed), the notes being kept, what changes drawn text
             static constexpr std::size_t kSerialSlots = 2048;
@@ -2873,12 +3215,213 @@ namespace esia::text
                 Layout* layout = nullptr;
             };
             std::array<SerialSlot, kSerialSlots> bySerial_{};
-            std::uint64_t layoutSerial_ = serial_ << 32;   // (unique among the text systems too)
             std::vector<DrawNote>* notes_ = nullptr;
             std::uint64_t drawGeneration_ = 1;
             std::uint64_t lastResets_[3] = {};
             bool wholePixelPens_ = false;   // the outlines are hinted across too (vertical stems), or the advances: pens on whole pixels
             std::unordered_map<std::uint64_t, int, IntHash> hintedAdvanceCache_;   // face, glyph, 26.6 ppem -> pixels
+            AtlasFront fronts_[3];   // atlas_, colorAtlas_, fieldAtlas_ (Look, Put)
+            std::uint64_t pinnedEpoch_ = 0;   // the batch (ThreadBatchEpoch) InBatch / PinBatch pinned the atlases in
+        };
+
+        // The text systems a thread used last, and its worker in each (trivially destructible: nothing runs at thread exit)
+        struct ThreadEntry
+        {
+            std::uint64_t serial;
+            FreeTypeTextSystem* worker;
+        };
+        constexpr unsigned kThreadEntries = 4;
+        thread_local ThreadEntry tSystems[kThreadEntries] = {};
+
+        // The text system a program gets: every call goes to the calling thread's FreeTypeTextSystem. A thread gets one
+        // at its first call (the first thread to call takes the one Init set up) and keeps it until ReleaseThread or until
+        // it has ended (its slot is then given to the next new thread); it finds it again through a few thread-local
+        // entries - one compare. What a thread draws opens its batch (esia/core/lease.hpp) when none is open, so it pins
+        // the glyph pages it uses; its NewFrame is its next batch start.
+        class ThreadedTextSystem final : public TextSystem
+        {
+        public:
+            ThreadedTextSystem(TextureRegistry& textures, const FreeTypeDesc& desc) : shared_(textures, desc) {}
+
+            ~ThreadedTextSystem() override
+            {
+                for (std::unique_ptr<Slot>& slot : slots_)
+                    slot->worker.reset();   // their layouts and buffers before the shared faces and library
+            }
+
+            bool Init()
+            {
+                if (FT_Init_FreeType(&shared_.ft) != 0)
+                {
+                    shared_.ft = nullptr;
+                    return false;
+                }
+                shared_.unicode = hb_unicode_funcs_get_default();
+                std::lock_guard<std::mutex> lock(slotsMutex_);
+                NewSlot();   // the first thread's: FreeType's settings and the atlas's kind set up now
+                return true;
+            }
+
+            // ---- every call: the calling thread's
+            FontId AddFontFile(const char* path, int faceIndex) override { return W().AddFontFile(path, faceIndex); }
+            FontId AddFontMemory(const void* data, std::size_t size, int faceIndex) override { return W().AddFontMemory(data, size, faceIndex); }
+            void AddFallback(FontId font) override { W().AddFallback(font); }
+            void NewFrame(const RasterParams& params) override { W().NewFrame(params); }
+            void SetRendering(const TextRendering& rendering) override
+            {
+                std::lock_guard<std::mutex> lock(shared_.renderingMutex);
+                shared_.pending = rendering;
+                shared_.pendingSerial.fetch_add(1, std::memory_order_release);
+            }
+            TextRendering Rendering() const override
+            {
+                std::lock_guard<std::mutex> lock(shared_.renderingMutex);
+                return shared_.pending;
+            }
+            TextMetrics Measure(FontRef font, std::string_view text, float wrapWidth, std::uint32_t flags) override
+            {
+                return W().Measure(font, text, wrapWidth, flags);
+            }
+            Vec2 Draw(DrawList& dl, FontRef font, Vec2 pos, Color color, std::string_view text, float wrapWidth, std::uint32_t flags,
+                      float scale) override
+            {
+                return D().Draw(dl, font, pos, color, text, wrapWidth, flags, scale);
+            }
+            void DrawGlyph(DrawList& dl, FontRef font, char32_t codepoint, Vec2 center, Color color) override
+            {
+                D().DrawGlyph(dl, font, codepoint, center, color);
+            }
+            void DrawOutline(DrawList& dl, FontRef font, Vec2 pos, const TextOutline& outline, std::string_view text, float wrapWidth,
+                             std::uint32_t flags, float scale) override
+            {
+                D().DrawOutline(dl, font, pos, outline, text, wrapWidth, flags, scale);
+            }
+            void DrawGlyphOutline(DrawList& dl, FontRef font, char32_t codepoint, Vec2 center, const TextOutline& outline) override
+            {
+                D().DrawGlyphOutline(dl, font, codepoint, center, outline);
+            }
+            Vec2 DrawShapes(DrawList& dl, FontRef font, Vec2 pos, const fx::Instance& material, EffectId effect, float weight, std::string_view text,
+                            float wrapWidth, std::uint32_t flags, float scale) override
+            {
+                return D().DrawShapes(dl, font, pos, material, effect, weight, text, wrapWidth, flags, scale);
+            }
+            const GlyphSlot* FindTile(std::uint64_t key) override { return D().FindTile(key); }
+            const GlyphSlot* AddTile(std::uint64_t key, const GlyphBitmap& bitmap) override { return D().AddTile(key, bitmap); }
+            std::uint64_t TileGeneration() override { return D().TileGeneration(); }
+            // (a Painter's: its batch opened and pinned once, at its creation)
+            TextSystem* ThreadSystem() override { return &D(); }
+            void SetDrawNotes(std::vector<DrawNote>* notes) override { W().SetDrawNotes(notes); }
+            bool ReplayDraws(std::span<const DrawNote> notes) override { return D().ReplayDraws(notes); }
+            bool CanReplayDraws(std::span<const DrawNote> notes) override { return W().CanReplayDraws(notes); }
+            void KeepLayouts(std::span<const std::uint64_t> layouts) override { W().KeepLayouts(layouts); }
+            std::uint64_t DrawGeneration() override { return W().DrawGeneration(); }
+            void CaretStops(FontRef font, std::string_view text, std::vector<CaretStop>& out) override { W().CaretStops(font, text, out); }
+
+            void ReleaseThread() override
+            {
+                for (unsigned i = 0; i < kThreadEntries; ++i)
+                    if (tSystems[i].serial == shared_.serial)
+                        tSystems[i] = ThreadEntry{0, nullptr};
+                const std::uint64_t me = CurrentThreadToken();
+                std::lock_guard<std::mutex> lock(slotsMutex_);
+                for (std::unique_ptr<Slot>& slot : slots_)
+                    if (slot->thread == me)
+                        Free(*slot);
+            }
+
+        private:
+            struct Slot
+            {
+                std::unique_ptr<FreeTypeTextSystem> worker;
+                std::uint64_t thread = 0;   // CurrentThreadToken of its thread; 0: free (slotsMutex_)
+            };
+
+            // The calling thread's worker. A thread's entry can only go stale through its own ReleaseThread, which clears
+            // it (a slot is given to another thread only once its own has ended).
+            FreeTypeTextSystem& W()
+            {
+                ThreadEntry* cache = tSystems;
+                FreeTypeTextSystem* worker;
+                if (cache[0].serial == shared_.serial)
+                    worker = cache[0].worker;   // (most calls: the text system used last on this thread)
+                else
+                    worker = Find(cache);
+                return *worker;
+            }
+
+            // ... its batch open and pinned: what draws
+            FreeTypeTextSystem& D()
+            {
+                FreeTypeTextSystem& worker = W();
+                worker.InBatch();
+                return worker;
+            }
+
+            FreeTypeTextSystem* Find(ThreadEntry* cache)
+            {
+                for (unsigned i = 1; i < kThreadEntries; ++i)
+                    if (cache[i].serial == shared_.serial)
+                    {
+                        std::swap(cache[0], cache[i]);
+                        return cache[0].worker;
+                    }
+                Slot& slot = Bind();
+                for (unsigned i = kThreadEntries - 1; i > 0; --i)   // the least recently used goes
+                    cache[i] = cache[i - 1];
+                cache[0] = ThreadEntry{shared_.serial, slot.worker.get()};
+                return slot.worker.get();
+            }
+
+            Slot& Bind()
+            {
+                const std::uint64_t me = CurrentThreadToken();
+                std::lock_guard<std::mutex> lock(slotsMutex_);
+                Slot* free = nullptr;
+                for (std::unique_ptr<Slot>& slot : slots_)
+                {
+                    if (slot->thread == me)
+                        return *slot;   // (an entry the cache let go)
+                    if (slot->thread == 0 && !free)
+                        free = slot.get();
+                }
+                if (!free)
+                    for (std::unique_ptr<Slot>& slot : slots_)
+                        if (!ThreadAlive(slot->thread))
+                        {
+                            Free(*slot);   // its thread has ended
+                            free = slot.get();
+                            break;
+                        }
+                if (!free)
+                    free = &NewSlot();
+                free->thread = me;
+                return *free;
+            }
+
+            Slot& NewSlot()
+            {
+                auto slot = std::make_unique<Slot>();
+                slot->worker = std::make_unique<FreeTypeTextSystem>(shared_);
+                if (!slot->worker->Init())
+                    throw std::bad_alloc();
+                slots_.push_back(std::move(slot));
+                return *slots_.back();
+            }
+
+            // A slot back to the pool with a fresh worker (layouts, scratch): the thread that had it ended, or cleared its
+            // own entry (ReleaseThread)
+            void Free(Slot& slot)
+            {
+                slot.thread = 0;
+                auto worker = std::make_unique<FreeTypeTextSystem>(shared_);
+                if (!worker->Init())
+                    throw std::bad_alloc();
+                slot.worker = std::move(worker);
+            }
+
+            SharedText shared_;
+            std::mutex slotsMutex_;
+            std::vector<std::unique_ptr<Slot>> slots_;   // never shrinks: cached entries point into it
         };
     }
 
@@ -2891,7 +3434,7 @@ namespace esia::text
             if (!ParseTextRendering(spec, d.rendering, &error))
                 std::fprintf(stderr, "esia: ESIA_TEXT_RENDERING: %s (ignored)\n", error.c_str());
         }
-        auto system = std::make_unique<FreeTypeTextSystem>(textures, d);
+        auto system = std::make_unique<ThreadedTextSystem>(textures, d);
         if (!system->Init())
             return nullptr;
         return system;
