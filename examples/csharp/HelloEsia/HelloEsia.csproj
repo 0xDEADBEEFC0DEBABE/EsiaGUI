@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Esia from C#: a WinForms window drawn with the C# bindings (bindings/csharp) through Win32Surface (Direct3D 11).
+       The native library: EsiaNativeDir = the bin directory of an Esia CMake build (esia.dll is copied next to the exe):
+         dotnet run -p:EsiaNativeDir=D:/build/esia/bin -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <RollForward>Major</RollForward>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <EsiaNativeDir Condition="'$(EsiaNativeDir)' == ''">$(MSBuildThisFileDirectory)..\..\..\build\windows-msvc\bin</EsiaNativeDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\bindings\csharp\Esia.NET\Esia.NET.csproj" />
+    <None Include="$(EsiaNativeDir)\esia.dll" Condition="Exists('$(EsiaNativeDir)\esia.dll')" Link="esia.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

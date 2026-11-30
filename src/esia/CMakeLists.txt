@@ -10,6 +10,7 @@
 #   esia_rhi_<n>   one target per backend, from src/esia/rhi/<n>/ (ESIA_BACKEND_<N>)
 #   esia_ui        a widget layer, where the tree has one (src/esia/ui: EsiaGUI's liquid-glass widgets)
 #   esia_platform_win32   the Win32 platform layer: input, IME, DPI, cursor, clipboard (ESIA_PLATFORM_WIN32)
+#   esia_c         the C API (include/esia/c/esia.h) as one shared library: esia.dll / libesia.so / libesia.dylib (ESIA_C_API)
 cmake_minimum_required(VERSION 3.24)
 include(CMakeDependentOption)
 
@@ -343,3 +344,15 @@ add_library(esia_shaders STATIC
 target_link_libraries(esia_shaders PUBLIC esia_rhi)
 esia_target_defaults(esia_shaders)
 add_library(esia::shaders ALIAS esia_shaders)
+
+# ------------------------------------------------------------------ C API
+# esia_c (src/esia/c): include/esia/c/esia.h as one shared library for C, C# (bindings/csharp) and other languages.
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(_esia_c_default OFF)   # an app links Esia statically there
+else()
+    set(_esia_c_default ${PROJECT_IS_TOP_LEVEL})
+endif()
+option(ESIA_C_API "Build esia_c: the C API as a shared library (esia.dll / libesia.so / libesia.dylib)" ${_esia_c_default})
+if(ESIA_C_API)
+    add_subdirectory(c)
+endif()

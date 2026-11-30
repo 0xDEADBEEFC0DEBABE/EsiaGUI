@@ -128,6 +128,51 @@ if(TARGET esia_text_ft)
     add_test(NAME esia_bench_smoke_in_flight COMMAND esia_bench --backend null --frames 3 --warmup 1 --size 640x400 --in-flight)
 endif()
 
+# The C API (src/esia/c): the scene of c_api/scene.c (C99) through the shared library against the same scene through the
+# C++ Painter - draw lists byte for byte, pixels on every backend that runs - and a C program on the library printing the
+# scene's hashes, which the C# bindings (bindings/csharp) must print too (ESIA_DOTNET_TESTS: needs the dotnet SDK).
+if(TARGET esia_c AND TARGET esia_text_ft)
+    enable_language(C)
+    function(_esia_c_program target)
+        set_target_properties(${target} PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /W4 /utf-8 $<$<BOOL:${ESIA_WERROR}>:/WX>)
+        else()
+            target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${ESIA_WERROR}>:-Werror>)
+        endif()
+    endfunction()
+    add_library(esia_c_test_scene STATIC c_api/scene.c c_api/scene.h)
+    target_include_directories(esia_c_test_scene PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/c_api)
+    target_link_libraries(esia_c_test_scene PUBLIC esia_c)
+    _esia_c_program(esia_c_test_scene)
+    esia_add_test(esia_c_api_tests c_api/test_c_api.cpp)
+    target_link_libraries(esia_c_api_tests PRIVATE esia_c_test_scene esia::render esia::svg esia_text_ft esia::backends)
+    target_compile_definitions(esia_c_api_tests PRIVATE ESIA_TEST_FONT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fonts")
+    # the pixels through the C API against the C++ API's: a test per backend (CI leaves out what a runner cannot run)
+    set_tests_properties(esia_c_api_tests PROPERTIES ENVIRONMENT "ESIA_C_API_BACKEND=none")
+    get_property(_esia_c_backends GLOBAL PROPERTY ESIA_BACKENDS)
+    foreach(_b ${_esia_c_backends})
+        if(NOT _b STREQUAL "null")
+            add_test(NAME esia_c_api_render_${_b} COMMAND esia_c_api_tests CApi.RendersAsCpp)
+            set_tests_properties(esia_c_api_render_${_b} PROPERTIES ENVIRONMENT "ESIA_C_API_BACKEND=${_b}")
+        endif()
+    endforeach()
+    add_executable(esia_c_api_hashes c_api/hashes.c)
+    target_link_libraries(esia_c_api_hashes PRIVATE esia_c_test_scene)
+    _esia_c_program(esia_c_api_hashes)
+    add_test(NAME esia_c_api_hashes COMMAND esia_c_api_hashes ${CMAKE_CURRENT_SOURCE_DIR}/fonts)
+    option(ESIA_DOTNET_TESTS "Test the C# bindings too (bindings/csharp; needs the dotnet SDK)" OFF)
+    if(ESIA_DOTNET_TESTS)
+        find_program(ESIA_DOTNET dotnet REQUIRED)
+        add_test(NAME esia_csharp_check
+                 COMMAND ${CMAKE_COMMAND} -DDOTNET=${ESIA_DOTNET} -DHASHES=$<TARGET_FILE:esia_c_api_hashes>
+                         -DLIB_DIR=$<TARGET_FILE_DIR:esia_c> -DPROJECT=${CMAKE_CURRENT_SOURCE_DIR}/csharp/EsiaCheck/EsiaCheck.csproj
+                         -DFONTS=${CMAKE_CURRENT_SOURCE_DIR}/fonts -DWORK=${CMAKE_CURRENT_BINARY_DIR}/csharp
+                         -P ${CMAKE_CURRENT_SOURCE_DIR}/csharp/run_csharp_check.cmake)
+        set_tests_properties(esia_csharp_check PROPERTIES TIMEOUT 600)
+    endif()
+endif()
+
 esia_add_test(esia_shader_tests shaders/test_shader_library.cpp)
 target_link_libraries(esia_shader_tests PRIVATE esia_shaders)
 

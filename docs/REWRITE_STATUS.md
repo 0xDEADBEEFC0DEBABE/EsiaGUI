@@ -193,6 +193,7 @@ shared their scroll state, menus too long for the display or creeping by a fract
 window, the wheel changing areas halfway, a field pushing the button after it out of view, a selection that stayed
 on a row index.
 
+* [C API and C# bindings](#c-api-and-c-bindings)
 * [Blur layers](#blur-layers)
 * [Several strokes as one shape](#several-strokes-as-one-shape)
 * [Open paths take only the points that can be nearest](#open-paths-take-only-the-points-that-can-be-nearest)
@@ -242,6 +243,47 @@ on a row index.
 * [7. Building and testing](#7-building-and-testing)
 * [8. Round 1: the core](#8-round-1-the-core)
 * [9. Next](#9-next)
+
+## C API and C# bindings
+
+Esia from C, C# and every language that calls C (2026-11-30): the render class behind a C ABI in one shared library,
+and C# bindings on it ([C_API.md](C_API.md)).
+
+### What changed
+
+* `include/esia/c/esia.h` (C99) and `src/esia/c`: CMake target `esia_c`, option `ESIA_C_API` (on at the top level, off
+  on iOS) - `esia.dll`, `libesia.so`, `libesia.dylib` with every backend of the build, the FreeType text system and SVG
+  inside; only the `esia_*` functions are exported (`--exclude-libs,ALL` on ELF, an exported-symbol pattern on Apple),
+  and the static libraries it links are built position-independent.
+* The API: textures, the text system (font files, memory, installed families, the default fallback chain, the
+  rendering spec), draw lists, the Painter (every shape, paths, text with and without a material, images, icons, SVG,
+  clips, masks, scales, glow / blur layers, edge fades), devices (headless of every backend; the host's Direct3D 11,
+  Direct3D 12, OpenGL, Vulkan and Metal devices and their targets; offscreen targets and readback), the renderer with
+  its parameters and statistics, and `esia_win32_surface`: a Direct3D 11 device and flip-model swap chain for a window.
+  Fixed-size types only; structs that may grow start with `size` (an older caller's shorter struct gets the defaults
+  after its fields); errors per thread; no exception crosses the boundary.
+* `DrawList::ContentHash()`: a hash of everything a list holds that the renderer reads (frame-change checks; the tests).
+* `bindings/csharp/Esia.NET` (netstandard2.1): blittable mirrors of the structs, `IDisposable` wrappers without
+  finalizers, UTF-8 strings on the stack, the C++ API's names (`Style.Default.Radius(18).Glass(...)`), scopes for push /
+  pop pairs. The managed assembly is `Esia.NET.dll`: Windows file names ignore case, so an `Esia.dll` next to the
+  application stood in front of the native `esia.dll` (EntryPointNotFoundException).
+* `examples/csharp/HelloEsia`: a WinForms window drawn every frame through `Win32Surface`.
+
+### Verified
+
+* `esia_c_api_tests`: the scene of `tests/c_api/scene.c` (C99) through the library and through the C++ Painter give
+  the same draw lists byte for byte on three frames, and the same pixels on Direct3D 9, 10, 11, 12, OpenGL, OpenGL ES
+  and Vulkan (RTX 4080 SUPER), in the clang-cl and the MSVC build; versioned structs, errors, `NULL` handles.
+* `esia_csharp_check` (`ESIA_DOTNET_TESTS`): the same scene through C# prints the C program's hashes.
+* ctest 46 / 46 (Debug, clang-cl, every Windows backend); MSVC `/W4 /WX`; the GNU flags on the new C++ files; the C
+  files as C99 with `-Wpedantic -Werror`; the header parses as C89.
+* HelloEsia at 238 fps (vsync, 240 Hz) on the second monitor, its back buffer read back through the API.
+
+### Not done
+
+* The UI core (`Context`) and EsiaGUI's widgets: the C API is the render class.
+* Text drawn from any thread and a queue handing other threads' drawing to the render thread (being designed).
+* A NuGet package with every platform's native library; HDR and Direct3D 12 in `esia_win32_surface`.
 
 ## Blur layers
 
