@@ -1,18 +1,22 @@
 // Esia - the C API (include/esia/c/esia.h) against the C++ API: the scene of scene.c drawn through the C API (the
 // shared library) and again through the C++ Painter (CppScene, Esia's static libraries in this test) must give the
 // same draw lists byte for byte (DrawList::ContentHash) and, rendered on every backend this machine runs, the same
-// pixels. Plus the API's own rules: errors, versioned structs, NULL handles.
+// pixels; so must drawing from other threads through the C API's draw queue and through esia::DrawQueue. Plus the
+// API's own rules: errors, versioned structs, NULL handles.
 #include "esia_test.hpp"
 #include "scene.h"
 
 #include "esia/core/draw_list.hpp"
 #include "esia/core/texture.hpp"
+#include "esia/render/draw_queue.hpp"
 #include "esia/render/painter.hpp"
 #include "esia/render/renderer.hpp"
 #include "esia/rhi/backend_registry.hpp"
 #include "esia/svg/svg.hpp"
 #include "esia/text/freetype.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdio>
@@ -20,6 +24,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace esia;
@@ -397,4 +402,256 @@ ESIA_TEST(CApi, RendersAsCpp)
         esia_device_destroy(cDevice);
     }
     std::printf("  %d backends compared\n", compared);
+}
+
+namespace
+{
+    // scene.c's esia_c_test_queue, through the C++ DrawQueue
+    void QueueDrawingCpp(DrawQueue& q, int k)
+    {
+        q.SetOrder(k);
+        const float y = 12.0f + 112.0f * (float)k;
+        q.AddRectFilled(Vec2(10, y), Vec2(150, y + 96), 0xFF3A2A1Eu, 12.0f, 0);
+        q.AddRect(Vec2(10, y), Vec2(150, y + 96), 0x80FFFFFFu, 12.0f, 0, 1.5f);
+        q.AddCircleFilled(Vec2(36, y + 30), 14.0f, 0xFF59C734u, 0);
+        q.AddCircle(Vec2(36, y + 70), 12.0f, 0xFF0A9FFFu, 0, 2.0f);
+        q.AddLine(Vec2(60, y + 80), Vec2(140, y + 88), 0xFF0A9FFFu, 2.0f);
+        const Vec2 pts[4] = {Vec2(170, y + 10), Vec2(200, y + 60), Vec2(230, y + 20), Vec2(300, y + 70)};
+        q.AddPolyline(pts, 4, 0xFF0AD6FFu, 0, 2.0f);
+        q.AddTriangle(Vec2(170, y + 90), Vec2(200, y + 90), Vec2(185, y + 70), 0xFFFFFFFFu, 1.0f);
+        q.AddTriangleFilled(Vec2(250, y + 90), Vec2(300, y + 90), Vec2(275, y + 60), 0xFFF25ABFu);
+        char label[48];
+        std::snprintf(label, sizeof label, "thread %d \xE6\xB6\xB2\xE6\x80\x81", k);
+        q.AddText(Vec2(60, y + 22), 0xFFFFFFFFu, label);
+        q.Paint().Rect(Xywh(60, y + 50, 70, 14), Style().Radius(6.0f).Fill(Color(0.2f, 0.6f, 1.0f, 0.8f)));
+    }
+}
+
+ESIA_TEST(CApi, RendersAsCppDrawQueue)
+{
+    // Two threads draw through the C API's draw queue, two through esia::DrawQueue; the render thread renders what they
+    // published over a background: the same pixels - on the backend ESIA_C_API_BACKEND names, as RendersAsCpp (with
+    // "none": the queues are drawn through and composed on the null device, nothing compared).
+    const char* only = std::getenv("ESIA_C_API_BACKEND");
+    const bool none = only && std::strcmp(only, "none") == 0;
+    rhi::RegisterBuiltinBackends();
+    for (int32_t i = 0; const char* name = esia_backend_name(i); ++i)
+    {
+        const bool isNull = std::strcmp(name, "null") == 0;
+        if (none ? !isNull : (isNull || (only && *only && std::strcmp(only, name) != 0)))
+            continue;
+        esia_headless_desc hd;
+        esia_headless_desc_init(&hd);
+        hd.width = 320;
+        hd.height = 240;
+        esia_target cTarget = 0;
+        esia_device* cDevice = esia_device_create_headless(name, &hd, &cTarget);
+        if (!cDevice)
+        {
+            std::printf("  %s: skipped (%s)\n", name, esia_last_error());
+            continue;
+        }
+        const rhi::BackendInfo* info = rhi::FindBackend(name);
+        rhi::HeadlessDesc chd;
+        chd.width = 320;
+        chd.height = 240;
+        std::string error;
+        rhi::HeadlessDevice h = info ? info->createHeadless(chd, error) : rhi::HeadlessDevice{};
+        ESIA_CHECK(h.device != nullptr);
+        if (!h.device)
+        {
+            esia_device_destroy(cDevice);
+            continue;
+        }
+        CSide c;
+        CppSide cpp;
+        ESIA_CHECK(c.Init() && cpp.Init());
+        esia_renderer* cRenderer = esia_renderer_create(cDevice);
+        render::Renderer cppRenderer(*h.device);
+
+        esia_draw_queue_desc qd;
+        esia_draw_queue_desc_init(&qd);
+        qd.text = c.text;
+        qd.font = c.assets.font;
+        esia_draw_queue* cq = esia_draw_queue_create(&qd);
+        ESIA_CHECK(cq != nullptr);
+        DrawQueueDesc cppDesc;
+        cppDesc.text = cpp.text.get();
+        cppDesc.font = cpp.assets.font;
+        auto cppq = std::make_unique<DrawQueue>(cppDesc);
+
+        // The threads draw before the render thread's first frame (a queue's first frame has no bounds), and stay until
+        // their drawing was rendered (a queue drops the threads that ended).
+        std::atomic<bool> cRendered{false}, cppRendered{false};
+        std::atomic<int> drawn{0};
+        std::vector<std::thread> threads;
+        for (int k = 0; k < 2; ++k)
+        {
+            threads.emplace_back([&, k] {
+                esia_draw_queue_commit(cq);   // (before drawing: this thread's batches end at its commits only)
+                esia_c_test_queue(cq, k);
+                esia_draw_queue_commit(cq);
+                ++drawn;
+                while (!cRendered.load())
+                    std::this_thread::yield();
+            });
+            threads.emplace_back([&, k] {
+                cppq->Commit();
+                QueueDrawingCpp(*cppq, k);
+                cppq->Commit();
+                ++drawn;
+                while (!cppRendered.load())
+                    std::this_thread::yield();
+            });
+        }
+        while (drawn.load() < 4)
+            std::this_thread::yield();
+
+        // a background on each side, the queue's drawing over it
+        esia_draw_list_reset(c.list, esia_rect_xywh(0, 0, 320, 240));
+        esia_painter_reset(c.painter, c.list, nullptr);
+        esia_painter_fill_rect(c.painter, esia_rect_xywh(0, 0, 320, 240), esia_rgba(0.08f, 0.08f, 0.1f, 1.0f), 0.0f);
+        esia_painter_reset(c.painter, nullptr, nullptr);
+        esia_frame f;
+        esia_draw_list* lists[1] = {c.list};
+        esia_frame_init(&f, lists, 1, 320, 240);
+        ESIA_CHECK(esia_renderer_render_queue(cRenderer, &f, cq, c.textures, cTarget, nullptr) == ESIA_TRUE);
+        ESIA_CHECK(esia_draw_queue_threads(cq) == 2);
+        cRendered = true;
+
+        cpp.list.Reset(Rect(0, 0, 320, 240));
+        Painter(cpp.list).FillRect(Rect(0, 0, 320, 240), Color(0.08f, 0.08f, 0.1f, 1.0f), 0.0f);
+        DrawData dd;
+        dd.lists.push_back(&cpp.list);
+        dd.displaySize = Vec2(320, 240);
+        cppq->Compose(dd);
+        ESIA_CHECK(dd.lists.size() == 3 && cppq->Threads() == 2);
+        ESIA_CHECK(cppRenderer.Render(dd, &cpp.textures, h.target));
+        cppRendered = true;
+        for (std::thread& t : threads)
+            t.join();
+
+        if (!none && h.device->GetCaps().readback)
+        {
+            std::vector<std::uint8_t> cPixels((std::size_t)320 * 240 * 4), cppPixels;
+            ESIA_CHECK(esia_device_read_pixels(cDevice, cTarget, 0, 0, 320, 240, cPixels.data(), cPixels.size()) == ESIA_TRUE);
+            ESIA_CHECK(h.device->ReadPixels(h.target, rhi::IRect{0, 0, 320, 240}, cppPixels));
+            ESIA_CHECK(cPixels == cppPixels);
+            if (cPixels.size() == cppPixels.size() && cPixels != cppPixels)
+            {
+                std::size_t n = 0, first = 0;
+                int most = 0;
+                for (std::size_t b = 0; b < cPixels.size(); ++b)
+                    if (const int d = std::abs((int)cPixels[b] - (int)cppPixels[b]); d > 0)
+                    {
+                        first = n++ == 0 ? b : first;
+                        most = std::max(most, d);
+                    }
+                std::printf("  %s: %zu bytes differ, at most by %d, the first at pixel (%zu, %zu)\n", name, n, most, (first / 4) % 320, (first / 4) / 320);
+            }
+            // and both threads' drawing shows - drawn before the first frame - over the background (20, 20, 26): inside
+            // each thread's filled card (30, 42, 58), clear of what is drawn on it
+            for (const int y : {100, 212})
+            {
+                const std::uint8_t* px = &cPixels[((std::size_t)y * 320 + 20) * 4];
+                ESIA_CHECK(px[0] >= 26 && px[0] <= 34 && px[1] >= 38 && px[1] <= 46 && px[2] >= 54 && px[2] <= 62);
+            }
+            std::printf("  %s (%s): draw queue pixels %s, hash %016" PRIx64 "\n", name, esia_device_adapter(cDevice),
+                        cPixels == cppPixels ? "equal" : "DIFFER", PixelHash(cPixels));
+        }
+        // the queues before their text systems, the renderers before their devices
+        esia_draw_queue_destroy(cq);
+        cppq.reset();
+        esia_renderer_destroy(cRenderer);
+        esia_device_destroy(cDevice);
+    }
+}
+
+ESIA_TEST(CApi, QueuePainterServesEveryThread)
+{
+    // One handle, taken once, for every thread and every batch: each call through it draws into the calling thread's
+    // batch (a thread that published draws on with it, never through a Painter its publish destroyed); destroying it
+    // does nothing, resetting it is refused; short-lived threads use it too.
+    rhi::RegisterBuiltinBackends();
+    esia_headless_desc hd;
+    esia_headless_desc_init(&hd);
+    hd.width = 64;
+    hd.height = 64;
+    esia_target target = 0;
+    esia_device* device = esia_device_create_headless("null", &hd, &target);
+    ESIA_CHECK(device != nullptr);
+    if (!device)
+        return;
+    esia_textures* textures = esia_textures_create();
+    esia_renderer* renderer = esia_renderer_create(device);
+    esia_draw_list* background = esia_draw_list_create();
+    esia_draw_list_reset(background, esia_rect_xywh(0, 0, 64, 64));
+    esia_draw_queue_desc qd;
+    esia_draw_queue_desc_init(&qd);
+    esia_draw_queue* q = esia_draw_queue_create(&qd);   // shapes only
+    esia_painter* p = esia_draw_queue_painter(q);
+    ESIA_CHECK(p != nullptr && esia_draw_queue_painter(q) == p);
+    esia_painter_destroy(p);   // the queue's: nothing happens
+    esia_painter_reset(p, background, nullptr);
+    ESIA_CHECK(std::strlen(esia_last_error()) > 0);   // refused
+
+    auto render = [&] {
+        esia_frame f;
+        esia_draw_list* lists[1] = {background};
+        esia_frame_init(&f, lists, 1, 64, 64);
+        return esia_renderer_render_queue(renderer, &f, q, textures, target, nullptr) == ESIA_TRUE;
+    };
+    constexpr int kThreads = 4, kBatches = 30;
+    std::atomic<int> done{0};
+    std::atomic<bool> looked{false};
+    std::vector<std::thread> threads;
+    for (int k = 0; k < kThreads; ++k)
+        threads.emplace_back([&, k] {
+            esia_style s;
+            esia_style_init(&s);
+            esia_style_fill(&s, esia_rgba(1, 1, 1, 1));
+            esia_draw_queue_commit(q);
+            for (int b = 0; b < kBatches; ++b)
+            {
+                for (int i = 0; i <= k; ++i)
+                    esia_painter_rect(p, esia_rect_xywh(8.0f * (float)i, 8.0f * (float)k, 6, 6), &s);
+                esia_draw_queue_commit(q);
+            }
+            ++done;
+            while (!looked.load())
+                std::this_thread::yield();   // (running until composed: an ended thread's drawing goes)
+        });
+    int frames = 0;
+    while (done.load() < kThreads)
+    {
+        ESIA_CHECK(render());
+        ++frames;
+    }
+    ESIA_CHECK(render());
+    ESIA_CHECK(esia_draw_queue_threads(q) == kThreads);
+    looked = true;
+    for (std::thread& t : threads)
+        t.join();
+    // threads that come and go, each drawing once through the same handle
+    for (int round = 0; round < 8; ++round)
+    {
+        std::vector<std::thread> wave;
+        for (int k = 0; k < 8; ++k)
+            wave.emplace_back([&] {
+                esia_style s;
+                esia_style_init(&s);
+                esia_style_fill(&s, esia_rgba(0, 1, 0, 1));
+                esia_painter_rect(p, esia_rect_xywh(1, 1, 4, 4), &s);
+                esia_draw_queue_commit(q);
+            });
+        for (std::thread& t : wave)
+            t.join();
+        ESIA_CHECK(render());
+    }
+    std::printf("  %d frames while %d threads drew %d batches each through one handle\n", frames, kThreads, kBatches);
+    esia_draw_queue_destroy(q);
+    esia_draw_list_destroy(background);
+    esia_renderer_destroy(renderer);
+    esia_textures_destroy(textures);
+    esia_device_destroy(device);
 }

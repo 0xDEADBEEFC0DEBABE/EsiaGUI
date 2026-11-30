@@ -104,7 +104,8 @@ namespace esia::svg
     // starts over: the lasting pages only when what is drawn frame after frame no longer fits in them, the recent ones
     // whenever animations fill them. A drawing larger than a page gets a texture of its own, kept while it is drawn.
     // A mask of icon size that lasts goes into the text's pages instead (Tile): drawn with the text around it.
-    // One per UI thread.
+    // One per drawing thread. Its pages and textures are pinned like glyph pages by the batch - or the DrawQueue list -
+    // that draws them (esia/core/lease.hpp): a list rendered on another thread keeps them while it is up.
     class ESIA_API Atlas
     {
     public:
@@ -146,9 +147,11 @@ namespace esia::svg
         int Rasterized() const { return rasterized_; }
 
     private:
-        struct Own   // a drawing larger than a page
+        // a drawing larger than a page: a texture of its own, pinned by what draws it (svg_atlas.cpp)
+        struct OwnTexture;
+        struct Own
         {
-            TextureId texture = 0;
+            OwnTexture* texture = nullptr;
             int width = 0, height = 0;   // with the border
             std::uint64_t frame = 0;     // the last frame it was drawn in
         };

@@ -70,7 +70,7 @@ extern "C" {
 /* The C API's version: a new function or struct field raises the minor part, a change that breaks callers the major
  * part. esia_api_version() is the library's. */
 #define ESIA_API_VERSION_MAJOR 1
-#define ESIA_API_VERSION_MINOR 0
+#define ESIA_API_VERSION_MINOR 1   /* 1.1: the draw queue */
 #define ESIA_API_VERSION ((ESIA_API_VERSION_MAJOR << 16) | ESIA_API_VERSION_MINOR)
 
 typedef int32_t esia_bool;
@@ -585,6 +585,59 @@ ESIA_C_API void esia_renderer_stats(const esia_renderer* renderer, esia_render_s
 ESIA_C_API void esia_renderer_release_surfaces(esia_renderer* renderer);
 /* A user effect: HLSL defining `float4 WgtEffect(WgtFx fx)` (docs/REWRITE.md); shapes use it with esia_style::effect. */
 ESIA_C_API void esia_renderer_set_effect_source(esia_renderer* renderer, esia_effect_id id, const char* name, const char* hlsl);
+
+/* ------------------------------------------------------------------------------- drawing from any thread */
+
+/* Drawing published from any thread to the thread that renders (esia/render/draw_queue.hpp): one object for every
+ * thread. A thread just draws - its batch begins with its first call and is published when its next burst of drawing
+ * begins after a pause; esia_draw_queue_commit publishes it at once (the lowest latency) and from then on that thread's
+ * batches end only at its commits (a thread that draws only now and then commits: its last drawing would wait for its
+ * next). The render thread draws every thread's latest whole batch (never half of one) until a newer one comes; its
+ * own drawing shows in the same frame. Text needs the FreeType text system (any thread). */
+typedef struct esia_draw_queue esia_draw_queue;
+
+typedef struct esia_draw_queue_desc
+{
+    uint32_t size;
+    esia_text* text;        /* NULL: shapes only */
+    esia_font font;         /* esia_draw_queue_add_text's */
+    double max_age;         /* > 0: a thread's drawing older than this many seconds is not drawn */
+    esia_painter_env env;   /* what every thread's painter draws with (its `text`: the queue's) */
+} esia_draw_queue_desc;
+
+ESIA_C_API void esia_draw_queue_desc_init(esia_draw_queue_desc* desc);
+ESIA_C_API esia_draw_queue* esia_draw_queue_create(const esia_draw_queue_desc* desc);
+/* after every thread stopped drawing through it and the last render using it returned */
+ESIA_C_API void esia_draw_queue_destroy(esia_draw_queue* queue);
+/* the queue's painter (the whole Painter API): each call through it draws into the calling thread's batch. One handle for
+ * every thread, good as long as the queue (keep it); the queue's, not the caller's to destroy or reset. Then publishing: */
+ESIA_C_API esia_painter* esia_draw_queue_painter(esia_draw_queue* queue);
+ESIA_C_API void esia_draw_queue_commit(esia_draw_queue* queue);
+ESIA_C_API void esia_draw_queue_discard(esia_draw_queue* queue);         /* drops the batch being drawn */
+ESIA_C_API void esia_draw_queue_clear(esia_draw_queue* queue);           /* this thread's drawing goes */
+ESIA_C_API void esia_draw_queue_set_order(esia_draw_queue* queue, int32_t order);   /* its place (ascending; 0, first come) */
+ESIA_C_API void esia_draw_queue_release_thread(esia_draw_queue* queue);  /* forgets this thread (ended threads go anyway) */
+/* What threads draw for - the target in UI units, its pixels per unit, the clock (seconds; < 0: none) - from now on,
+ * instead of each render's frame (the default; before the first render: no bounds, one pixel per unit). */
+ESIA_C_API void esia_draw_queue_set_frame(esia_draw_queue* queue, esia_rect clip, float pixels_per_unit, double time);
+/* Dear ImGui's ImDrawList on the calling thread's list: colors 0xAABBGGRR (IM_COL32), the same arguments; `segments`
+ * is ignored (exact shapes); flags: ImDrawFlags (rounded corners; 1 = a closed polyline) */
+ESIA_C_API void esia_draw_queue_add_line(esia_draw_queue* q, esia_vec2 a, esia_vec2 b, uint32_t col, float thickness);
+ESIA_C_API void esia_draw_queue_add_rect(esia_draw_queue* q, esia_vec2 min, esia_vec2 max, uint32_t col, float rounding, int32_t flags,
+                                         float thickness);
+ESIA_C_API void esia_draw_queue_add_rect_filled(esia_draw_queue* q, esia_vec2 min, esia_vec2 max, uint32_t col, float rounding, int32_t flags);
+ESIA_C_API void esia_draw_queue_add_circle(esia_draw_queue* q, esia_vec2 center, float radius, uint32_t col, int32_t segments, float thickness);
+ESIA_C_API void esia_draw_queue_add_circle_filled(esia_draw_queue* q, esia_vec2 center, float radius, uint32_t col, int32_t segments);
+ESIA_C_API void esia_draw_queue_add_triangle(esia_draw_queue* q, esia_vec2 a, esia_vec2 b, esia_vec2 c, uint32_t col, float thickness);
+ESIA_C_API void esia_draw_queue_add_triangle_filled(esia_draw_queue* q, esia_vec2 a, esia_vec2 b, esia_vec2 c, uint32_t col);
+ESIA_C_API void esia_draw_queue_add_polyline(esia_draw_queue* q, const esia_vec2* points, int32_t count, uint32_t col, int32_t flags,
+                                             float thickness);
+ESIA_C_API void esia_draw_queue_add_text(esia_draw_queue* q, esia_vec2 pos, uint32_t col, const char* str, int32_t len);
+ESIA_C_API void esia_draw_queue_add_text_font(esia_draw_queue* q, esia_font font, esia_vec2 pos, uint32_t col, const char* str, int32_t len);
+/* The render thread: `frame`'s lists and, above them, every thread's latest drawing (`frame` may have no lists). */
+ESIA_C_API esia_bool esia_renderer_render_queue(esia_renderer* renderer, const esia_frame* frame, esia_draw_queue* queue, esia_textures* textures,
+                                               esia_target target, const esia_render_params* params);
+ESIA_C_API int32_t esia_draw_queue_threads(const esia_draw_queue* queue);   /* threads with drawing up */
 
 /* ----------------------------------------------------------------------------------------- Win32 window surface */
 

@@ -4,6 +4,8 @@
 #include "esia/c/esia.h"
 #include "scene.h"
 
+#include <stdio.h>
+
 static const char* const kSvg =
     "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>"
     "<path d='M12 2 L22 12 L12 22 L2 12 Z' fill='currentColor'/></svg>";
@@ -129,4 +131,33 @@ void esia_c_test_scene(esia_painter* p, const esia_c_test_assets* a, int frame)
     esia_painter_begin_glow_layer(p, esia_rgba(0.3f, 0.6f, 1.0f, 0.5f), 8.0f, 1.0f, 1.0f);
     esia_painter_line_color(p, esia_vec2_xy(250, 110), esia_vec2_xy(300, 110), 2.0f, esia_rgba(0.6f, 0.8f, 1.0f, 1.0f));
     esia_painter_end_glow_layer(p);
+}
+
+void esia_c_test_queue(esia_draw_queue* q, int k)
+{
+    const float y = 12.0f + 112.0f * (float)k;
+    esia_vec2 pts[4];
+    char label[48];
+    esia_painter* p;
+    esia_style s;
+    esia_draw_queue_set_order(q, k); /* (threads that start together: their order fixed) */
+    esia_draw_queue_add_rect_filled(q, esia_vec2_xy(10, y), esia_vec2_xy(150, y + 96), 0xFF3A2A1Eu, 12.0f, 0);
+    esia_draw_queue_add_rect(q, esia_vec2_xy(10, y), esia_vec2_xy(150, y + 96), 0x80FFFFFFu, 12.0f, 0, 1.5f);
+    esia_draw_queue_add_circle_filled(q, esia_vec2_xy(36, y + 30), 14.0f, 0xFF59C734u, 0);
+    esia_draw_queue_add_circle(q, esia_vec2_xy(36, y + 70), 12.0f, 0xFF0A9FFFu, 0, 2.0f);
+    esia_draw_queue_add_line(q, esia_vec2_xy(60, y + 80), esia_vec2_xy(140, y + 88), 0xFF0A9FFFu, 2.0f);
+    pts[0] = esia_vec2_xy(170, y + 10);
+    pts[1] = esia_vec2_xy(200, y + 60);
+    pts[2] = esia_vec2_xy(230, y + 20);
+    pts[3] = esia_vec2_xy(300, y + 70);
+    esia_draw_queue_add_polyline(q, pts, 4, 0xFF0AD6FFu, 0, 2.0f);
+    esia_draw_queue_add_triangle(q, esia_vec2_xy(170, y + 90), esia_vec2_xy(200, y + 90), esia_vec2_xy(185, y + 70), 0xFFFFFFFFu, 1.0f);
+    esia_draw_queue_add_triangle_filled(q, esia_vec2_xy(250, y + 90), esia_vec2_xy(300, y + 90), esia_vec2_xy(275, y + 60), 0xFFF25ABFu);
+    snprintf(label, sizeof label, "thread %d \xE6\xB6\xB2\xE6\x80\x81", k);
+    esia_draw_queue_add_text(q, esia_vec2_xy(60, y + 22), 0xFFFFFFFFu, label, -1);
+    p = esia_draw_queue_painter(q);
+    esia_style_init(&s);
+    esia_style_radius(&s, 6.0f);
+    esia_style_fill(&s, esia_rgba(0.2f, 0.6f, 1.0f, 0.8f));
+    esia_painter_rect(p, esia_rect_xywh(60, y + 50, 70, 14), &s);
 }

@@ -1,7 +1,7 @@
 # esia_c: the C API (include/esia/c/esia.h) as one shared library - esia.dll / libesia.so / libesia.dylib - with the
 # renderer, every backend of the build, the FreeType text system and SVG inside it: what C, C# (bindings/csharp) and
 # other languages load. Only the esia_* functions are exported.
-add_library(esia_c SHARED esia_c.cpp esia_c_devices.cpp esia_c_win32.cpp esia_c_internal.hpp ${ESIA_ROOT}/include/esia/c/esia.h)
+add_library(esia_c SHARED esia_c.cpp esia_c_devices.cpp esia_c_queue.cpp esia_c_win32.cpp esia_c_internal.hpp ${ESIA_ROOT}/include/esia/c/esia.h)
 set_target_properties(esia_c PROPERTIES
     OUTPUT_NAME esia
     CXX_VISIBILITY_PRESET hidden

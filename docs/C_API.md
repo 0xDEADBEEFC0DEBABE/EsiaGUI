@@ -44,13 +44,42 @@ The C API has the C++ API's rules:
 | --- | --- |
 | `esia_textures` | any; a texture created or updated shows from the next frame that renders it |
 | `esia_svg` (a parsed document) | any (immutable) |
-| `esia_text`, `esia_svg_atlas` | the one thread that draws text / SVG with them |
-| `esia_draw_list`, `esia_painter` | one thread at a time per object: several lists may be recorded on several threads at once, text, SVG and flat drawing only on their text system's / atlas's thread |
+| `esia_text` | any (each thread lays out and draws with state of its own: [THREADING.md](THREADING.md)) |
+| `esia_svg_atlas` | the one thread that draws SVG with it (one per drawing thread) |
+| `esia_draw_list`, `esia_painter` | one thread at a time per object: several lists may be recorded on several threads at once |
+| `esia_draw_queue` | any: each thread draws into lists of its own (below) |
 | `esia_device`, `esia_renderer`, `esia_win32_surface` | the thread that owns the device (where the host renders) |
 | `esia_last_error` | per thread |
 
-Drawing text from any thread, and a queue that hands what other threads drew to the render thread, are being
-designed; they will come to the C API as new functions, without changing these.
+## Drawing from any thread
+
+One `esia_draw_queue` for every thread ([THREADING.md](THREADING.md)): any thread draws - Dear ImGui's `ImDrawList`
+calls with its colors (`0xAABBGGRR`), or the whole Painter API through `esia_draw_queue_painter` - and the render thread
+draws every thread's latest whole batch over its frame:
+
+```c
+esia_draw_queue_desc qd;
+esia_draw_queue_desc_init(&qd);
+qd.text = text;                          /* NULL: shapes only */
+qd.font = font;                          /* esia_draw_queue_add_text's */
+esia_draw_queue* queue = esia_draw_queue_create(&qd);
+
+/* any thread, any time */
+esia_draw_queue_add_rect_filled(queue, esia_vec2_xy(10, 10), esia_vec2_xy(200, 40), 0xDC281E1Eu, 8.0f, 0);
+esia_draw_queue_add_text(queue, esia_vec2_xy(18, 18), 0xFFFFFFFFu, "Speed 120", -1);
+esia_draw_queue_commit(queue);           /* optional: publishes at once (else at the thread's next burst) */
+
+/* the render thread, every frame: its lists (any number, none too) and every thread's drawing above them */
+esia_renderer_render_queue(renderer, &frame, queue, textures, target, NULL);
+
+/* at the end: after every thread stopped drawing and the last render returned, before the text system */
+esia_draw_queue_destroy(queue);
+```
+
+`esia_draw_queue_set_order` (the calling thread's place), `esia_draw_queue_discard`, `esia_draw_queue_clear`,
+`esia_draw_queue_release_thread`, `esia_draw_queue_set_frame` and `max_age` take over what is automatic. The painter
+`esia_draw_queue_painter` returns is the queue's: each call through it draws into the calling thread's batch, so one
+handle serves every thread for as long as the queue (keep it); destroying it does nothing, resetting it is refused.
 
 ## A frame
 
@@ -159,6 +188,8 @@ surface.Present(vsync: true);
   Silk.NET; `Device.CreateD3D12`, `CreateOpenGL`, `CreateVulkan`, `CreateMetal` as in C.
 * Errors throw `EsiaException` with the library's message; `Library.ApiVersion` is the native library's C API version
   (`Library.BindingsApiVersion`: the one the bindings were written for).
+* `DrawQueue`: drawing from any thread (`queue.AddText(pos, DrawQueue.Col32(255, 255, 255), "...")`,
+  `queue.Paint()`), `Renderer.Render(queue, frame, textures, target)` on the render thread.
 
 `examples/csharp/HelloEsia` is a WinForms window drawn every frame through `Win32Surface`: glass over moving light, a
 live chart, a progress ring, buttons that light up under the mouse (`--screenshot <png>` writes its back buffer).
@@ -172,16 +203,19 @@ live chart, a progress ring, buttons that light up under the mouse (`--screensho
 * `esia_c_api_render_<backend>`: the same pixels, rendered through the C API and through the C++ API on that backend's
   headless device and read back (one test per backend, so that CI leaves out what a runner cannot run; the test
   executable without `ESIA_C_API_BACKEND` compares every backend the machine runs).
-* `esia_c_api_hashes` (`tests/c_api/hashes.c`): a C program on the library printing the scene's hashes.
+  The same test runs `CApi.RendersAsCppDrawQueue`: two threads through the C API's queue and two through
+  `esia::DrawQueue` (scene.c's `esia_c_test_queue`), the same pixels.
+* `esia_c_api_hashes` (`tests/c_api/hashes.c`): a C program on the library printing the scene's hashes (`--queue`: and
+  the pixel hash of the queue's drawing, rendered on the platform's best device).
 * `esia_csharp_check` (CMake option `ESIA_DOTNET_TESTS`, needs the dotnet SDK): `tests/csharp/EsiaCheck` draws the scene
-  through the C# bindings and must print the same lines - every struct, enum and call of the bindings reaches the
-  library as the C scene's do.
+  and the queue's drawing through the C# bindings and must print the same lines - every struct, enum and call of the
+  bindings reaches the library as the C scene's do.
 
-Change `scene.c`, `CppScene` in `test_c_api.cpp` and `tests/csharp/EsiaCheck/Program.cs` together.
+Change `scene.c`, `CppScene` / `QueueDrawingCpp` in `test_c_api.cpp` and `tests/csharp/EsiaCheck/Program.cs`
+together.
 
 ## Not yet
 
 * The UI core (`esia::Context`: windows, ids, input, layout) and EsiaGUI's widgets: the C API is the render class.
-* Drawing text from any thread and the hand-over queue (being designed, see above).
 * A NuGet package with the native libraries of every platform (the bindings are a project to reference for now).
 * HDR and the D3D12 swap chain in `esia_win32_surface` (a host can do both with its own device today).
