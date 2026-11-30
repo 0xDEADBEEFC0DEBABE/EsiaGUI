@@ -193,6 +193,41 @@ namespace Esia
         [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)]
         internal static extern void esia_renderer_set_effect_source(IntPtr renderer, uint id, byte* name, byte* hlsl);
 
+        // drawing from any thread
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)] internal static extern void esia_draw_queue_desc_init(out NativeDrawQueueDesc desc);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)] internal static extern IntPtr esia_draw_queue_create(NativeDrawQueueDesc* desc);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)] internal static extern void esia_draw_queue_destroy(IntPtr queue);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)] internal static extern IntPtr esia_draw_queue_painter(IntPtr queue);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)] internal static extern void esia_draw_queue_commit(IntPtr queue);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)] internal static extern void esia_draw_queue_discard(IntPtr queue);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)] internal static extern void esia_draw_queue_clear(IntPtr queue);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)] internal static extern void esia_draw_queue_set_order(IntPtr queue, int order);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)] internal static extern void esia_draw_queue_release_thread(IntPtr queue);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)]
+        internal static extern void esia_draw_queue_set_frame(IntPtr queue, Rect clip, float pixelsPerUnit, double time);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)] internal static extern void esia_draw_queue_add_line(IntPtr q, Vec2 a, Vec2 b, uint col, float thickness);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)]
+        internal static extern void esia_draw_queue_add_rect(IntPtr q, Vec2 min, Vec2 max, uint col, float rounding, int flags, float thickness);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)]
+        internal static extern void esia_draw_queue_add_rect_filled(IntPtr q, Vec2 min, Vec2 max, uint col, float rounding, int flags);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)]
+        internal static extern void esia_draw_queue_add_circle(IntPtr q, Vec2 center, float radius, uint col, int segments, float thickness);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)]
+        internal static extern void esia_draw_queue_add_circle_filled(IntPtr q, Vec2 center, float radius, uint col, int segments);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)]
+        internal static extern void esia_draw_queue_add_triangle(IntPtr q, Vec2 a, Vec2 b, Vec2 c, uint col, float thickness);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)]
+        internal static extern void esia_draw_queue_add_triangle_filled(IntPtr q, Vec2 a, Vec2 b, Vec2 c, uint col);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)]
+        internal static extern void esia_draw_queue_add_polyline(IntPtr q, Vec2* points, int count, uint col, int flags, float thickness);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)]
+        internal static extern void esia_draw_queue_add_text(IntPtr q, Vec2 pos, uint col, byte* str, int len);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)]
+        internal static extern void esia_draw_queue_add_text_font(IntPtr q, Font font, Vec2 pos, uint col, byte* str, int len);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)]
+        internal static extern int esia_renderer_render_queue(IntPtr renderer, NativeFrame* frame, IntPtr queue, IntPtr textures, uint target, RenderParams* p);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)] internal static extern int esia_draw_queue_threads(IntPtr queue);
+
         // Win32 window surface
         [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)] internal static extern IntPtr esia_win32_surface_create(IntPtr hwnd, NativeSurfaceDesc* desc);
         [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)] internal static extern void esia_win32_surface_destroy(IntPtr surface);

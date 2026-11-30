@@ -6,10 +6,11 @@ request into it that changes more than documentation (`docs/`, Markdown files, `
 (section 5); a fifth, `Backend branches`, commits `main` with one backend each to the branches `directx`, `opengl`,
 `vulkan` and `metal` after every push to `main` (`tools/branches/backend_branches.py`, seconds on Linux), also after a
 documentation-only push. Leave those pushes to it: a push to the backend branches from a person's account makes GitHub
-offer that person "Compare & pull request" for each of them for an hour, and they are never merged back. Every job
-builds with `-DESIA_WERROR=ON`, runs `ctest`, writes a table of every test and every conformance scene to the job's
-summary (`.github/scripts/ctest_report.py`) and uploads the conformance images, the diff images of failures, the
-CTest JUnit file and the test logs as an artifact named after the job (kept 14 days).
+offer that person "Compare & pull request" for each of them for an hour, and they are never merged back; a sixth,
+`Threads`, runs the threading tests under ThreadSanitizer and under AddressSanitizer + UBSan on pull requests that touch
+the engine (section 1). Every job builds with `-DESIA_WERROR=ON`, runs `ctest`, writes a table of every test and every
+conformance scene to the job's summary (`.github/scripts/ctest_report.py`) and uploads the conformance images, the diff
+images of failures, the CTest JUnit file and the test logs as an artifact named after the job (kept 14 days).
 
 A conformance test that finds no device for its backend exits with 77 and CTest shows it as *skipped*, not passed.
 `ctest_report.py --require <regex>` turns a skipped test into a failure for the tests a job exists to run, so a
@@ -34,6 +35,24 @@ runner image that loses a driver cannot turn a job green by skipping everything.
 The job pins Mesa's CPU drivers (`VK_DRIVER_FILES` = lavapipe's ICD, `LIBGL_ALWAYS_SOFTWARE`, `GALLIUM_DRIVER=llvmpipe`)
 and fails before building when `vulkaninfo` shows no validation layer or no llvmpipe device; `logs/drivers.txt` in the
 artifact has `vulkaninfo --summary` and `eglinfo -B`.
+
+### Threads (`threads.yml`, ubuntu-24.04)
+
+| Job | Runs |
+| --- | --- |
+| `linux-clang-tsan` | the `linux-clang-tsan` preset (clang 18 + lld, `-fsanitize=thread`, RelWithDebInfo) with OpenGL and Vulkan; `ctest`: `esia_thread_tests` (thread batches and leases, atlas generations and pins, pin collectors, text from four threads at once, the DrawQueue under three drawing threads, text stress while the atlas starts over, one thread drawing into six queues, lists that stay up while the atlas starts over, a thread behind a rendering change; and the randomized stress tests of `test_thread_stress.cpp`, 3 s each), the C API's tests with its queue on lavapipe and llvmpipe, the text goldens. A report fails the test (`TSAN_OPTIONS=halt_on_error=1`) |
+| `linux-clang-asan` | the `linux-clang-asan` preset (AddressSanitizer + UndefinedBehaviorSanitizer, `-fno-sanitize-recover=undefined`): the same tests and `esia_render_tests` - a use after free, an overflow, a leak or undefined behavior fails the test |
+
+It runs on pull requests that change `include/esia/{c,core,render,text}`, `src/esia/{c,core,render,text}`,
+`tests/c_api`, `tests/threads`, `tests/render`, `tests/esia_test.cpp`, the presets or the workflow, and by hand; not on
+pushes to `main`. `ESIA_STRESS_SECONDS` sets how long each stress test runs (1 s by default, 3 s here) and
+`ESIA_STRESS_SEED` its seed (printed by each run). The sanitizers'
+runtimes are `libclang-rt-18-dev` (clang only recommends it, and the job installs with `--no-install-recommends`). The
+runner's kernel lays the address space out with 32 random bits, more than ThreadSanitizer's shadow memory allows: the
+job sets `vm.mmap_rnd_bits=28` first. The tests' default suppressions (`__tsan_default_suppressions` in
+`tests/esia_test.cpp`) drop reports with a frame in Mesa's lavapipe or llvmpipe: they are not built with the sanitizer,
+their worker threads hand work over through futexes it does not see, and it took lavapipe's own `memcpy` / `memset` in
+two of them for a race (once in 79 local runs). `TSAN_OPTIONS=suppressions=<file>` adds more.
 
 ### Windows (`windows.yml`, windows-2022)
 

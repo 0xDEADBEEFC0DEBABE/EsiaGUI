@@ -19,6 +19,9 @@ typedef struct esia_c_test_assets
 const char* esia_c_test_svg(void);
 /* The 320 x 240 scene at frame `frame` (some of it moves with the frame). */
 void esia_c_test_scene(esia_painter* p, const esia_c_test_assets* a, int frame);
+/* What drawing thread `k` (0 or 1) draws through a draw queue - Dear ImGui's helpers and the painter - into its batch
+ * (the caller commits). */
+void esia_c_test_queue(esia_draw_queue* q, int k);
 
 #ifdef __cplusplus
 }

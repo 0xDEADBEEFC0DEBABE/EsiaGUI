@@ -1,8 +1,9 @@
 // Esia - the C API test scene (tests/c_api/scene.c) drawn through the C# bindings. It prints the draw-list hash of
 // frames 0, 1 and 2 as esia_c_api_hashes does: the same lines prove that every struct, enum and call of the bindings
 // reaches the library as the C scene's do. Change scene.c, test_c_api.cpp's CppScene and this file together.
+// --queue: scene.c's draw queue drawing too (esia_c_test_queue), rendered on the platform's best device, its pixel hash.
 //
-//   EsiaCheck <font directory> [--png <file> --backend <name>]   (a picture of frame 2, rendered headless)
+//   EsiaCheck <font directory> [--queue] [--png <file> --backend <name>]   (a picture of frame 2, rendered headless)
 using System;
 using System.IO;
 using Esia;
@@ -97,16 +98,74 @@ internal static class Program
         return px;
     }
 
+    // scene.c's esia_c_test_queue, through C#
+    private static void QueueDrawing(DrawQueue q, int k)
+    {
+        float y = 12.0f + 112.0f * k;
+        q.SetOrder(k);
+        q.AddRectFilled(V(10, y), V(150, y + 96), 0xFF3A2A1Eu, 12.0f, 0);
+        q.AddRect(V(10, y), V(150, y + 96), 0x80FFFFFFu, 12.0f, 0, 1.5f);
+        q.AddCircleFilled(V(36, y + 30), 14.0f, 0xFF59C734u, 0);
+        q.AddCircle(V(36, y + 70), 12.0f, 0xFF0A9FFFu, 0, 2.0f);
+        q.AddLine(V(60, y + 80), V(140, y + 88), 0xFF0A9FFFu, 2.0f);
+        q.AddPolyline(stackalloc Vec2[] { V(170, y + 10), V(200, y + 60), V(230, y + 20), V(300, y + 70) }, 0xFF0AD6FFu, 0, 2.0f);
+        q.AddTriangle(V(170, y + 90), V(200, y + 90), V(185, y + 70), 0xFFFFFFFFu, 1.0f);
+        q.AddTriangleFilled(V(250, y + 90), V(300, y + 90), V(275, y + 60), 0xFFF25ABFu);
+        q.AddText(V(60, y + 22), 0xFFFFFFFFu, $"thread {k} \u6DB2\u6001");
+        using Painter p = q.Paint();
+        p.Rect(R(60, y + 50, 70, 14), Style.Default.Radius(6.0f).Fill(new Color(0.2f, 0.6f, 1.0f, 0.8f)));
+    }
+
+    // both threads' drawing from this one, over a background, as esia_c_api_hashes --queue: the pixels' FNV-1a hash
+    private static void QueueHash(TextureRegistry textures, TextSystem text, Font font)
+    {
+        Device device;
+        uint target;
+        try
+        {
+            device = Device.CreateHeadless(HeadlessDesc.Make(320, 240), out target);
+        }
+        catch (EsiaException)
+        {
+            Console.WriteLine("queue no device");
+            return;
+        }
+        using (device)
+        using (var renderer = new Renderer(device))
+        using (var queue = new DrawQueue(text, font))
+        using (var background = new DrawList())
+        using (var painter = new Painter())
+        {
+            queue.Commit();   // before drawing: this thread's batches end at its commits only
+            QueueDrawing(queue, 0);
+            QueueDrawing(queue, 1);
+            queue.Commit();
+            background.Reset(R(0, 0, 320, 240));
+            painter.Reset(background, PainterEnv.Default);
+            painter.FillRect(R(0, 0, 320, 240), new Color(0.08f, 0.08f, 0.1f, 1.0f), 0.0f);
+            painter.End();
+            renderer.Render(new[] { background }, queue, new FrameInfo(320, 240), textures, target, RenderParams.Default);
+            byte[] px = device.ReadPixels(target, 320, 240);
+            ulong h = 14695981039346656037ul;
+            foreach (byte b in px)
+                h = (h ^ b) * 1099511628211ul;
+            Console.WriteLine($"queue {h:x16}");
+        }
+    }
+
     private static int Main(string[] args)
     {
         string fonts = args.Length > 0 ? args[0] : ".";
         string? png = null, backend = null;   // null: the platform's best backend that runs here
-        for (int i = 1; i + 1 < args.Length; i += 2)
+        bool queueHash = false;
+        for (int i = 1; i < args.Length; ++i)
         {
-            if (args[i] == "--png")
-                png = args[i + 1];
-            else if (args[i] == "--backend")
-                backend = args[i + 1];
+            if (args[i] == "--png" && i + 1 < args.Length)
+                png = args[++i];
+            else if (args[i] == "--backend" && i + 1 < args.Length)
+                backend = args[++i];
+            else if (args[i] == "--queue")
+                queueHash = true;
         }
         if (Library.ApiVersion >> 16 != Library.BindingsApiVersion >> 16)
         {
@@ -138,6 +197,8 @@ internal static class Program
             painter.End();
             Console.WriteLine($"frame {frame} {list.Hash:x16}");
         }
+        if (queueHash)
+            QueueHash(textures, text, assets.Font);
 
         if (png != null)
         {

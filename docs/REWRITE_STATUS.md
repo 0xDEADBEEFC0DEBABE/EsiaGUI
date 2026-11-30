@@ -193,6 +193,7 @@ shared their scroll state, menus too long for the display or creeping by a fract
 window, the wheel changing areas halfway, a field pushing the button after it out of view, a selection that stayed
 on a row index.
 
+* [Drawing from any thread](#drawing-from-any-thread)
 * [C API and C# bindings](#c-api-and-c-bindings)
 * [Blur layers](#blur-layers)
 * [Several strokes as one shape](#several-strokes-as-one-shape)
@@ -244,6 +245,96 @@ on a row index.
 * [8. Round 1: the core](#8-round-1-the-core)
 * [9. Next](#9-next)
 
+## Drawing from any thread
+
+Any thread draws - shapes, text, glass, glows, SVG - and the render thread draws it in its next frame, with nothing to
+set up (2026-11-30, [THREADING.md](THREADING.md)).
+
+### What changed
+
+* `esia/core/lease.hpp`: thread batches and leases. A lookup inside a thread's batch pins the glyph-atlas generation it
+  returns slots from; a batch ends at its thread's next batch start (its pins released: the frame contract) or is handed
+  over as a `Lease`, released after the Render that drew its lists. A pin of a current generation stays from one batch
+  to the next while nothing starts the atlas over (`PinOwner::KeepPin`): no lock in a frame that adds no glyph. Threads
+  that end with a batch open are swept (a thread handle on Windows, a pthread key elsewhere). A list drawn beside
+  others on its thread (a queue's) has pins of its own, a `PinCollector`: a pin of everything the thread's batch holds
+  when it opens, and of everything the thread pins until it is closed.
+* `text::GlyphAtlas`: generations - a start-over rewinds in place when nothing pins the current one (one thread:
+  always, exactly as before), else freezes it and starts on new pages; a frozen generation goes with its last pin, and
+  may outlive its atlas.
+* The FreeType text system from any thread: `SharedText` (FreeType under one recursive lock - glyph misses, font loads,
+  bitmap-font layouts -, an append-only face list, the fallbacks, the rendering, the atlases) and a `FreeTypeTextSystem`
+  per thread (layouts and placed quads, smooth-motion history, draw memo, front caches of the atlases, scratch), found by
+  `ThreadedTextSystem` through thread-local entries; a Painter finds its thread's once (`TextSystem::ThreadSystem`).
+  `TextSystem::ReleaseThread`; slots of ended threads go to new ones.
+* `esia::DrawQueue` (`esia/render/draw_queue.hpp`): one object for every thread, a triple buffer per drawing thread,
+  batches published whole - automatically at the next burst after a pause, or by `Commit` - and composed above or below
+  a `DrawData` by the render thread; Dear ImGui's `ImDrawList` calls (`AddRect`, `AddText` ..., `Col32`); `SetOrder`,
+  `SetFrame`, `maxAge`, `Discard`, `Clear`, `ReleaseThread`. Before the first `Compose` its frame has no bounds. Each
+  list goes with its `PinCollector`'s pins; a thread drawing through queues only gets one batch a burst (several queues:
+  still one); a thread finds its producer by its token beyond the four queues it keeps at hand.
+* The C API 1.1: `esia_draw_queue_*`, `esia_renderer_render_queue`; C#: `DrawQueue`, `Renderer.Render(queue, ...)`.
+
+### Verified
+
+* Single-thread cost: rcbench, 7 alternated rounds of 600 frames on Direct3D 11 against the build without threads:
+  `labels` +0.1 %, `movinglabels` -0.2 %, `text` 0.0 %, `widgets` +0.3 %, the scenes of many targets within their
+  runs' spread. (Pinning at every reuse cost 4-9 % first; pinning once a batch, a Painter's thread state found once and
+  pins kept from batch to batch brought it back.) Again after the fixes below, 11 rounds: `widgets` 0.0 %, `labels`
+  -0.5 %, `text` +1.1 % (0.2 us a frame: slower in 11 of 18 paired rounds, within the runs' spread); 7 rounds:
+  `movinglabels` +0.9 %, `fills` +0.5 %, `circles` -0.5 %.
+* Pixels: the 45 conformance scenes, 3 frames each, byte for byte the same as main on Direct3D 9, 10, 11, 12, OpenGL,
+  OpenGL ES and Vulkan (314 images).
+* `esia_thread_tests`: start-overs with and without pins, kept pins, ended threads' pins, a generation outliving its
+  atlas, pin collectors, four threads drawing text with the pixels of one, a thread behind a rendering change, whole
+  batches only through the queue while three threads draw, text stress while the atlas starts over every few frames,
+  one thread drawing into six queues, lists that stay up while the atlas starts over (the render thread's own drawing,
+  a second queue on one thread), a large SVG drawing's texture held by its list, a pool thread drawing on through a
+  queue after releasing its text state; and seven randomized stress tests (`test_thread_stress.cpp`,
+  `ESIA_STRESS_SECONDS`, `ESIA_STRESS_SEED`): a small atlas hammered while it starts over and changes kind (every held
+  glyph's texels checked against a copy of every upload), threads that come and go, the text system's every call at
+  once while the rendering, fonts and fallbacks change, the queue under producers of every kind, SVG from every thread,
+  a queue destroyed while its threads run on, five lists that stay up rendered alone again and again (their pixels
+  never change).
+* Review and stress before the merge (2026-12-01) - the step-by-step tests had not found these:
+  * a thread drawing into more than four queues made a new producer at every call (its commits lost, memory growing);
+  * a list drawn in a batch its queue had not begun - the render thread's own drawing, a second queue on one thread -
+    went without pins: after an atlas start-over a list that stayed up showed other glyphs, or none (`PinCollector`);
+  * `DrawQueue::Clear` reset a list with a reference into its own clip stack (MSVC's debug check stopped it);
+  * a pool thread releasing its text state (`TextSystem::ReleaseThread`) in the middle of a queue's batch left the
+    batch's Painter on the freed state: a use after free (AddressSanitizer);
+  * a thread behind a rendering change rasterized its new glyphs with its old rendering into the atlas every thread
+    shares, kept there for everyone (1026 - 2214 bytes of a label differed); two changes taken in the other order could
+    put the older one back;
+  * a new thread's text state read the rendering asked for while `SetRendering` wrote it (ThreadSanitizer, one CPU and
+    three instances at once only);
+  * an SVG drawing larger than an atlas page lost its texture while a list that drew it was still up;
+  * `DrawQueue::Threads` read a flag the render thread writes under another lock; a `GlowContainment` in a queue's
+    environment would have been written by every thread;
+  * the C API's queue painter could outlive the Painter it pointed to (a C# `Paint()` kept across a commit) and its
+    per-thread handles grew with every thread: one handle now, resolved to the calling thread's batch at every call;
+  * the Painter's flat tiles turned a corner rounded to nothing into NaN coverage (UBSan: a float-to-int conversion).
+* `CApi.RendersAsCppDrawQueue` (every backend's `esia_c_api_render_<backend>`): two threads through the C API's queue,
+  two through `esia::DrawQueue`, the same pixels on all seven; `esia_csharp_check`: the C# queue against C.
+* ctest 55 / 55 (Debug, clang-cl, every Windows backend, the C# check on); MSVC `/W4 /WX`; the GNU flags on every
+  changed C++ file; the C files as C99, the header as C89.
+* CI on the branch (Linux, Windows, macOS, by hand): green on fcc3874. Its first runs found what the fast local GPU
+  never showed - `Commit()` had not put a thread into explicit commits, a slow call (a glyph's first rasterization on
+  WARP, llvmpipe, a debug build) counted as a pause, one long tick raised the automatic mode's pause, and `make_shared`
+  broke the MinGW link - all fixed; the queue tests then passed 48 times in 16 parallel instances here.
+* Sanitizers (2026-12-01): ThreadSanitizer and AddressSanitizer + UBSan on Linux (Ubuntu 24.04, clang 18, lavapipe and
+  llvmpipe) - the thread, C API, text and render tests, the stress tests 5 - 10 s each, on all CPUs, pinned to one, and
+  three instances at once - and AddressSanitizer on Windows (clang-cl, Direct3D 11): no report left. The one report
+  outside Esia - inside lavapipe, between two of its own worker threads (once in 79 runs) - is suppressed for Mesa's
+  drivers in `tests/esia_test.cpp`, checked against a library built like it. The Threads workflow runs both sanitizers
+  on pull requests.
+
+### Not done
+
+* The `Context` building a frame while the render thread renders the last one (frames in flight): it stays on one
+  thread.
+* One worker pool for distance fields and large SVG drawings.
+
 ## C API and C# bindings
 
 Esia from C, C# and every language that calls C (2026-11-30): the render class behind a C ABI in one shared library,
@@ -282,7 +373,8 @@ and C# bindings on it ([C_API.md](C_API.md)).
 ### Not done
 
 * The UI core (`Context`) and EsiaGUI's widgets: the C API is the render class.
-* Text drawn from any thread and a queue handing other threads' drawing to the render thread (being designed).
+* Text drawn from any thread and a queue handing other threads' drawing to the render thread: done since
+  ([Drawing from any thread](#drawing-from-any-thread)).
 * A NuGet package with every platform's native library; HDR and Direct3D 12 in `esia_win32_surface`.
 
 ## Blur layers

@@ -614,6 +614,24 @@ ESIA_TEST(Painter, FlatShapesAreGeometryThatBatchesWithText)
     ESIA_CHECK(tt.added == before + 1 && d5.FxInstances().empty());
 }
 
+// A radius too small to round to an eighth of a pixel makes a square corner: the tile of a radius-0 rectangle, not a
+// superellipse of radius 0 (its exponent divided by the radius: NaN coverage, a float-to-int conversion UBSan reports)
+ESIA_TEST(Painter, FlatCornerRoundedToNothingIsSquare)
+{
+    TileText tt;
+    PainterEnv env;
+    env.text = &tt;
+    env.flat = true;
+    for (const float radius : {0.0f, 0.03f, 0.0001f, 0.02f})   // (0.06 is an eighth of a pixel: a round corner)
+    {
+        DrawList dl = MakeList();
+        Painter p(dl, Fx(env));
+        p.Rect(Rect(10.25f, 10.5f, 60.75f, 40.25f), Style().Radius(radius).Fill(Color::White()));
+        ESIA_CHECK(dl.FxInstances().empty() && !dl.Quads().empty());
+    }
+    ESIA_CHECK(tt.added == 1);   // one tile: every one of them square
+}
+
 // A tile covers pixels as the FX shader does: saturate(0.5 - distance), the middle full, the margin empty
 ESIA_TEST(Painter, FlatTilesCoverAsTheShaderDoes)
 {
@@ -1189,9 +1207,10 @@ ESIA_TEST(Painter, SolidLinesAreTheirStyledLines)
         ESIA_CHECK(a.FxInstances().size() == b.FxInstances().size() && a.Commands().size() == b.Commands().size());
         if (a.Quads().size() != b.Quads().size() || a.Vertices().size() != b.Vertices().size() || a.FxInstances().size() != b.FxInstances().size())
             continue;
-        ESIA_CHECK(std::memcmp(a.Quads().data(), b.Quads().data(), a.Quads().size() * sizeof(QuadInstance)) == 0);
-        ESIA_CHECK(std::memcmp(a.Vertices().data(), b.Vertices().data(), a.Vertices().size() * sizeof(Vertex)) == 0);
-        ESIA_CHECK(std::memcmp(a.FxInstances().data(), b.FxInstances().data(), a.FxInstances().size() * sizeof(fx::Instance)) == 0);
+        // (memcmp takes no null pointer, not even for nothing: an empty vector's data() may be one)
+        ESIA_CHECK(a.Quads().empty() || std::memcmp(a.Quads().data(), b.Quads().data(), a.Quads().size() * sizeof(QuadInstance)) == 0);
+        ESIA_CHECK(a.Vertices().empty() || std::memcmp(a.Vertices().data(), b.Vertices().data(), a.Vertices().size() * sizeof(Vertex)) == 0);
+        ESIA_CHECK(a.FxInstances().empty() || std::memcmp(a.FxInstances().data(), b.FxInstances().data(), a.FxInstances().size() * sizeof(fx::Instance)) == 0);
         ESIA_CHECK(k == 2 ? a.Quads().empty() : a.Quads().size() == 1 + 5 + 5 + 5);   // the line, the waves, the zigzag less its repeat; the turn geometry
     }
 }
