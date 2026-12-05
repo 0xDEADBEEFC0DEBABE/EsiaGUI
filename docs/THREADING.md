@@ -145,8 +145,8 @@ few thread-local entries, and by its thread token beyond them (a thread drawing 
   `esia_csharp_check`: the C# bindings' queue against C.
 * The Threads workflow (`.github/workflows/threads.yml`): these tests under ThreadSanitizer, and under AddressSanitizer
   + UBSan, on Linux, for pull requests that touch the engine and by hand. Mesa's software drivers (lavapipe, llvmpipe)
-  are not built with them and their worker threads hand work over through futexes ThreadSanitizer does not see: reports
-  with a frame in them are suppressed (`tests/esia_test.cpp`). Locally also pinned to one CPU (`taskset -c 0`:
+  and the LLVM they compile shaders with are not built with them, and their worker threads hand work over through
+  futexes ThreadSanitizer does not see: reports with a frame in them are suppressed (`tests/esia_test.cpp`). Locally also pinned to one CPU (`taskset -c 0`:
   preemption anywhere) and three instances at once - the two ways that found a race the plain runs did not.
 
 ## 5. Not done

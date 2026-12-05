@@ -36,9 +36,10 @@ namespace esia::test
 }
 
 // ThreadSanitizer builds (the linux-clang-tsan preset, docs/THREADING.md): Mesa's software drivers - lavapipe, and
-// llvmpipe behind OpenGL - are not built with it, and their worker threads hand work to each other through futexes it
-// does not see, so it takes the drivers' own memcpy / memset in those threads for races. Reports with a frame in one of
-// those libraries are dropped (TSAN_OPTIONS=suppressions=<file> adds more).
+// llvmpipe behind OpenGL - and the LLVM they compile shaders with on their worker threads are not built with it, and
+// those threads hand work to each other through futexes it does not see, so it takes the drivers' own memcpy / memset
+// and LLVM's compares in those threads for races. Reports with a frame in one of those libraries are dropped
+// (TSAN_OPTIONS=suppressions=<file> adds more).
 #if defined(__SANITIZE_THREAD__)
 #define ESIA_TEST_TSAN 1
 #elif defined(__has_feature)
@@ -50,7 +51,8 @@ namespace esia::test
 extern "C" const char* __tsan_default_suppressions()
 {
     return "race:libvulkan_lvp.so\n"
-           "race:libgallium\n";
+           "race:libgallium\n"
+           "race:libLLVM\n";
 }
 #endif
 
