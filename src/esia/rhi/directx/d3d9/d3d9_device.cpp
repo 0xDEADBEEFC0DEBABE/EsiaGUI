@@ -1090,11 +1090,20 @@ namespace esia::rhi::d3d9
             return true;
         }
 
+        // The shader object of a bytecode, created once. A refusal is remembered too (an entry without an object): a
+        // user effect is asked for again every frame while it may still be compiling, and one the device cannot run
+        // would call CreatePixelShader - and log - every frame (a 4914-slot effect on NVIDIA's 4096: 3 ms and a line a
+        // frame on an RTX 4080).
         const Shader* ShaderOf(const d3d::Bytecode& code, bool vertex) const
         {
             auto it = shaders_.find(code.get());
-            if (it != shaders_.end())
-                return &it->second;
+            if (it == shaders_.end())
+                it = shaders_.emplace(code.get(), CreateShader(code, vertex)).first;
+            return it->second.vs || it->second.ps ? &it->second : nullptr;
+        }
+
+        Shader CreateShader(const d3d::Bytecode& code, bool vertex) const
+        {
             Shader s;
             std::string error;
             const auto* words = reinterpret_cast<const DWORD*>(code->data());
@@ -1115,14 +1124,12 @@ namespace esia::rhi::d3d9
                 else if (!created)
                     log_.Check(hr, "CreatePixelShader");
             }
-            if (!created)
-                return nullptr;
-            if (!ParseConstantTable(*code, s.info, error))
+            if (created && !ParseConstantTable(*code, s.info, error))
             {
                 log_.Printf(LogLevel::Error, "SM3 bytecode: %s", error.c_str());
-                return nullptr;
+                created = false;
             }
-            return &shaders_.emplace(code.get(), std::move(s)).first->second;
+            return created ? s : Shader();
         }
 
         // Everything a pass relies on (and host callbacks may change).
@@ -1272,7 +1279,8 @@ namespace esia::rhi::d3d9
         d3d::HandleTable<Buf> buffers_;
         mutable d3d::HandleTable<Pipe> pipelines_;   // mutable: GetPipelineStatus completes background builds
         std::unordered_map<IDirect3DSurface9*, std::uint32_t> wrapped_;
-        // shader objects and their constant tables per bytecode (the process-wide cache keeps the keys alive)
+        // shader objects and their constant tables per bytecode (the process-wide cache keeps the keys alive); an entry
+        // without an object: refused (ShaderOf)
         mutable std::unordered_map<const std::vector<std::uint8_t>*, Shader> shaders_;
         ComPtr<IDirect3DVertexDeclaration9> uiDecl_, fxDecl_, fullscreenDecl_, quadDecl_;
         ComPtr<IDirect3DVertexBuffer9> cornerIds_, fullscreenIds_, instanceIds_;

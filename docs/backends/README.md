@@ -368,7 +368,9 @@ generated SPIR-V, GLSL, ESSL and MSL have them as location 0 index 0 / 1 (`color
   their features; the full shader, the fallback of refused and pending variants, may not be creatable on a device
   limited to 512 slots. A shader over the device's slots (a large user effect) is refused by `CreatePixelShader`;
   the backend compares the disassembly's slot count (`d3d::InstructionSlots`) with the device's and logs that as
-  information, not as an error.
+  information, not as an error - once: the refusal is kept with the bytecode's shader objects. The renderer asks
+  for a user effect's pipeline again every frame while it has none (it may still be compiling), and a refused
+  `CreatePixelShader` every frame cost 3 ms of each frame on an RTX 4080 (Cipher's chrome effect, 4914 slots).
   Render targets cannot be locked, so uploads to them and readback go through a level of a `D3DPOOL_SYSTEMMEM`
   texture, which every texture format has; offscreen plain surfaces do not (NVIDIA's driver has no L8 one, the glyph
   atlas's format, though it takes L8 render targets). Keep those textures for later uploads and write one again only
