@@ -39,14 +39,20 @@ namespace glass
         bool SetScRgb();
         // A waitable swap chain: blocks until the frame presented last has gone to the screen, so that the buffer to draw
         // into is free. Without it Direct3D 10 / 11 make the GPU wait for that buffer at the frame's first draw into it -
-        // inside the frame's GPU timestamps, most of a refresh with vsync. Returns at once when not waitable.
+        // inside the frame's GPU timestamps, most of a refresh with vsync. Returns at once when not waitable. Waits a
+        // quarter of a second at most; where the object is never signalled (one frame a second was reported on a GeForce
+        // 9600 GT with its last driver under Windows 10 and in a VMware guest: every frame took the whole wait), after three
+        // such waits in a row with the window on the screen it waits no more: the GPU waits for the buffer instead, as
+        // without the object.
         void WaitForBuffer();
         void Present(bool vsync);
         IDXGISwapChain1* Get() const { return swap_.Get(); }
 
     private:
         ComPtr<IDXGISwapChain1> swap_;
-        HANDLE frameReady_ = nullptr;   // the frame latency waitable object
+        HANDLE frameReady_ = nullptr;   // the frame latency waitable object (null: not waited for)
+        HWND hwnd_ = nullptr;
+        int missedWaits_ = 0;           // waits in a row that ended at the time limit with the window on the screen
         UINT flags_ = 0;                // the creation flags, which ResizeBuffers wants again
         bool tearing_ = false;
     };

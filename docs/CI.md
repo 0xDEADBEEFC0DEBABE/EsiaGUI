@@ -50,9 +50,10 @@ pushes to `main`. `ESIA_STRESS_SECONDS` sets how long each stress test runs (1 s
 runtimes are `libclang-rt-18-dev` (clang only recommends it, and the job installs with `--no-install-recommends`). The
 runner's kernel lays the address space out with 32 random bits, more than ThreadSanitizer's shadow memory allows: the
 job sets `vm.mmap_rnd_bits=28` first. The tests' default suppressions (`__tsan_default_suppressions` in
-`tests/esia_test.cpp`) drop reports with a frame in Mesa's lavapipe or llvmpipe: they are not built with the sanitizer,
-their worker threads hand work over through futexes it does not see, and it took lavapipe's own `memcpy` / `memset` in
-two of them for a race (once in 79 local runs). `TSAN_OPTIONS=suppressions=<file>` adds more.
+`tests/esia_test.cpp`) drop reports with a frame in Mesa's lavapipe or llvmpipe or in the LLVM they compile shaders
+with: they are not built with the sanitizer, their worker threads hand work over through futexes it does not see, and it
+took lavapipe's own `memcpy` / `memset` in two of them for a race (once in 79 local runs), and LLVM comparing a buffer
+another of them had just allocated (once in CI). `TSAN_OPTIONS=suppressions=<file>` adds more.
 
 ### Windows (`windows.yml`, windows-2022)
 

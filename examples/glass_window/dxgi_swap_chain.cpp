@@ -50,6 +50,8 @@ namespace glass
     bool FlipSwapChain::Create(IDXGIFactory2* factory, IUnknown* device, HWND hwnd, int width, int height, UINT buffers, DXGI_FORMAT format,
                                std::string& error, bool waitable)
     {
+        hwnd_ = hwnd;
+        missedWaits_ = 0;
         ComPtr<IDXGIFactory5> f5;
         BOOL allowTearing = FALSE;
         if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&f5))))
@@ -93,10 +95,24 @@ namespace glass
 
     void FlipSwapChain::WaitForBuffer()
     {
-        // a second at most: a window the compositor holds back (hidden, on a monitor going to sleep) must not stop the
-        // frame loop for good
-        if (frameReady_)
-            ::WaitForSingleObjectEx(frameReady_, 1000, TRUE);
+        constexpr DWORD kWaitMs = 250;   // a window the compositor holds back (minimized, hidden, on a monitor going to
+                                         // sleep) must not stop the frame loop for good
+        constexpr int kMissedWaitsToGiveUp = 3;
+        if (!frameReady_)
+            return;
+        if (::WaitForSingleObjectEx(frameReady_, kWaitMs, TRUE) != WAIT_TIMEOUT)
+        {
+            missedWaits_ = 0;
+            return;
+        }
+        // on the screen and still not signalled: an object this system never signals (WaitForBuffer) - after a few
+        // frames, not waited for again
+        if (::IsIconic(hwnd_) || !::IsWindowVisible(hwnd_) || ++missedWaits_ < kMissedWaitsToGiveUp)
+            return;
+        ::CloseHandle(frameReady_);
+        frameReady_ = nullptr;
+        std::fprintf(stderr, "glass: the swap chain's frame latency object was not signalled for %d frames in a row: frames are no longer waited for\n",
+                     kMissedWaitsToGiveUp);
     }
 
     bool FlipSwapChain::SetScRgb()
