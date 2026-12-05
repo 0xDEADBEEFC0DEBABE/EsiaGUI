@@ -1,10 +1,11 @@
 // Direct3D 9: every program compiles for SM3 with the prelude (and the FX shader for the feature masks batches use,
 // glass included); a host render target surface wrapped, drawn into and read back; the host's state restored;
-// FX variants built in the background.
+// FX variants built in the background; a user effect too large for the device refused once.
 #include "esia/rhi/backend_registry.hpp"
 #include "esia/rhi/d3d9.hpp"
 #include "d3d_shader.hpp"
 #include "esia_test.hpp"
+#include <cstring>
 #include <d3d9.h>
 
 void EsiaRegisterBackend_d3d9();
@@ -15,6 +16,45 @@ using esia::rhi::d3d::ComPtr;
 namespace esia::rhi::d3d9::blobs
 {
     extern const unsigned char esia_sm3_prelude_hlsli[];
+}
+
+namespace
+{
+    // A Direct3D 9Ex device of a 1 x 1 popup window, the way a host makes one; `device` stays null on a machine
+    // without one.
+    struct HostDevice
+    {
+        HWND hwnd = nullptr;
+        ComPtr<IDirect3DDevice9Ex> device;
+
+        HostDevice()
+        {
+            ComPtr<IDirect3D9Ex> d3d;
+            if (FAILED(Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d)))
+                return;
+            WNDCLASSW wc = {};
+            wc.lpfnWndProc = DefWindowProcW;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.lpszClassName = L"EsiaD3D9Test";
+            RegisterClassW(&wc);
+            hwnd = CreateWindowW(L"EsiaD3D9Test", L"test", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
+            D3DPRESENT_PARAMETERS pp = {};
+            pp.BackBufferWidth = pp.BackBufferHeight = 1;
+            pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+            pp.hDeviceWindow = hwnd;
+            pp.Windowed = TRUE;
+            if (FAILED(d3d->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, nullptr, &device)))
+                device = nullptr;
+        }
+        ~HostDevice()
+        {
+            device = nullptr;
+            if (hwnd)
+                DestroyWindow(hwnd);
+        }
+        HostDevice(const HostDevice&) = delete;
+        HostDevice& operator=(const HostDevice&) = delete;
+    };
 }
 
 ESIA_TEST(D3D9Shaders, Sm3ProgramsAndVariants)
@@ -103,29 +143,13 @@ ESIA_TEST(D3D9Textures, UploadAndReadBackAnR8Target)
 
 ESIA_TEST(D3D9Host, WrapDrawRestore)
 {
-    ComPtr<IDirect3D9Ex> d3d;
-    if (FAILED(Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d)))
+    const HostDevice host;
+    if (!host.device)
     {
-        std::printf("  skipped: no Direct3D 9Ex\n");
+        std::printf("  skipped: no Direct3D 9Ex device\n");
         return;
     }
-    WNDCLASSW wc = {};
-    wc.lpfnWndProc = DefWindowProcW;
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"EsiaD3D9Test";
-    RegisterClassW(&wc);
-    const HWND hwnd = CreateWindowW(L"EsiaD3D9Test", L"test", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
-    D3DPRESENT_PARAMETERS pp = {};
-    pp.BackBufferWidth = pp.BackBufferHeight = 1;
-    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
-    pp.hDeviceWindow = hwnd;
-    pp.Windowed = TRUE;
-    ComPtr<IDirect3DDevice9Ex> device;
-    if (FAILED(d3d->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, nullptr, &device)))
-    {
-        std::printf("  skipped: no D3D9 device\n");
-        return;
-    }
+    const ComPtr<IDirect3DDevice9Ex>& device = host.device;
     auto dev = rhi::d3d9::CreateDevice(device.Get(), true);
     ESIA_CHECK(dev != nullptr);
     if (!dev)
@@ -183,7 +207,6 @@ ESIA_TEST(D3D9Host, WrapDrawRestore)
     if (px.size() == 32 * 16 * 4)
         ESIA_CHECK(px[0] == 0 && px[1] == 0 && std::abs(px[2] - 128) <= 1 && px[3] == 255);
     dev->DestroyTexture(t);
-    DestroyWindow(hwnd);
 }
 
 // Background FX variants (Caps::asyncPipelines): CreatePipeline returns at once with a Pending variant that compiles
@@ -226,4 +249,78 @@ ESIA_TEST(D3D9Pipelines, BackgroundVariants)
     ESIA_CHECK(h.device->ValidationErrors() == 0);
     h.device->DestroyPipeline(p);
     h.device->DestroyPipeline(full);
+}
+
+// A user effect whose pixel shader has more instruction slots than the device takes (NVIDIA's 4096) is refused by
+// CreatePixelShader. The renderer asks for an effect's pipeline again every frame while there is none (it may still be
+// compiling): the refusal is remembered - one CreatePixelShader and one log line, not one a frame (Cipher's chrome
+// effect: 3 ms of every frame on an RTX 4080, and a line a frame).
+ESIA_TEST(D3D9Pipelines, OversizedEffectRefusedOnce)
+{
+    const HostDevice host;
+    if (!host.device)
+    {
+        std::printf("  skipped: no Direct3D 9Ex device\n");
+        return;
+    }
+    D3DCAPS9 dc = {};
+    host.device->GetDeviceCaps(&dc);
+    if (dc.MaxPixelShader30InstructionSlots > 4096)
+    {
+        std::printf("  skipped: the device takes %lu instruction slots, more than the effect needs\n", (unsigned long)dc.MaxPixelShader30InstructionSlots);
+        return;
+    }
+    struct Seen
+    {
+        int refusals = 0, errors = 0;
+    } seen;
+    rhi::d3d9::Desc desc;
+    desc.device = host.device.Get();
+    desc.debug.logUser = &seen;
+    desc.debug.log = [](void* user, rhi::d3d::LogLevel level, const char* msg) {
+        Seen& s = *static_cast<Seen*>(user);
+        if (std::strstr(msg, "instruction slots"))
+            ++s.refusals;
+        else if (level == rhi::d3d::LogLevel::Error)
+        {
+            ++s.errors;
+            std::fprintf(stderr, "%s\n", msg);
+        }
+    };
+    auto dev = rhi::d3d9::CreateDevice(desc);
+    ESIA_CHECK(dev != nullptr);
+    if (!dev)
+        return;
+    rhi::PipelineDesc d;
+    d.program = rhi::ShaderProgram::Fx;
+    d.layout = rhi::VertexLayout::None;
+    d.topology = rhi::Topology::TriangleStrip;
+    d.blend = rhi::BlendMode::Premultiplied;
+    d.effect = 7;
+    // the full FX shader (~3.9k slots) and about 35 a step here (four sincos)
+    d.effectSource = "float4 WgtEffect(WgtFx fx)\n"
+                     "{\n"
+                     "    float4 c = fx.fill;\n"
+                     "    [unroll] for (int i = 0; i < 48; ++i)\n"
+                     "        c = frac(c.yzwx * 1.618 + sin(c * (i + 2)));\n"
+                     "    return c;\n"
+                     "}\n";
+    // it compiles on a worker: no pipeline while it does, and none after (refused)
+    for (int i = 0; i < 6000 && seen.refusals == 0 && seen.errors == 0; ++i)
+    {
+        const rhi::Pipeline p = dev->CreatePipeline(d);
+        ESIA_CHECK(!p);
+        if (p)
+        {
+            dev->DestroyPipeline(p);
+            return;
+        }
+        Sleep(10);
+    }
+    ESIA_CHECK(seen.refusals == 1 && seen.errors == 0);
+    // asked again, as the renderer does every frame: no new attempt, no new line
+    for (int i = 0; i < 10; ++i)
+        ESIA_CHECK(!dev->CreatePipeline(d));
+    ESIA_CHECK(seen.refusals == 1);
+    ESIA_CHECK(dev->ValidationErrors() == 0);
 }
