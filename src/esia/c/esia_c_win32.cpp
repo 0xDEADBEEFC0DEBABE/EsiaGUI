@@ -49,7 +49,8 @@ struct esia_win32_surface
     ID3D11DeviceContext* context = nullptr;
     IDXGISwapChain1* swap = nullptr;
     ID3D11RenderTargetView* rtv = nullptr;
-    HANDLE frameReady = nullptr;
+    HANDLE frameReady = nullptr;   // the frame latency waitable object (null: not waited for)
+    int missedWaits = 0;           // waits in a row that ended at the time limit with the window on the screen
     UINT swapFlags = 0;
     bool tearing = false;
     int width = 0, height = 0;
@@ -273,7 +274,19 @@ ESIA_C_API esia_target esia_win32_surface_begin(esia_win32_surface* surface, con
         }
     }
     if (s.frameReady)
-        WaitForSingleObjectEx(s.frameReady, 1000, TRUE);
+    {
+        // a quarter of a second at most: a window the compositor holds back (minimized, hidden, on a monitor going to
+        // sleep) must not stop the caller's loop. Where the object is never signalled (one frame a second was
+        // reported on a GeForce 9600 GT with its last driver under Windows 10 and in a VMware guest), three such waits in
+        // a row with the window on the screen and it is not waited for again - the GPU waits for the buffer instead.
+        if (WaitForSingleObjectEx(s.frameReady, 250, TRUE) != WAIT_TIMEOUT)
+            s.missedWaits = 0;
+        else if (!IsIconic(s.hwnd) && IsWindowVisible(s.hwnd) && ++s.missedWaits >= 3)
+        {
+            CloseHandle(s.frameReady);
+            s.frameReady = nullptr;
+        }
+    }
     if (clear)
     {
         const float c[4] = {clear->r, clear->g, clear->b, clear->a};
